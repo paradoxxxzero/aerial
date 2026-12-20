@@ -31,6 +31,7 @@ export const CLOUD_LAYERS = [
 
 export const PRECIP_LAYER = 'mtg_fd:h40b'
 export const PRECIP_STYLE = 'mtg_fd:mtg_h40b_default'
+export const MOTION_LAYER = 'mtg_fd:ir105_hrfi' // IR brightness temperature: clouds stand out from terrain
 export const BASE_LAYERS = [
   'backgrounds:ne_background',
   'backgrounds:ne_boundary_lines_land',
@@ -68,58 +69,101 @@ export function getLegendUrl(layer, style) {
   return `${WMS}?${params.toString()}`
 }
 
-// The layer's `default` time is the most recently ingested frame.
-// Omitting `time` in GetMap uses it, but we need the value to build a timeline.
-const LATEST_KEY = 'aerial:latest-time'
+// Each layer's `default` time is the most recently ingested frame and its
+// Dimension extent ("start/end/period") says how far back frames exist. We
+// need both to build a timeline that never offers a frame the server cannot
+// serve, and to notice when a newer frame has been ingested.
+const LAYER_TIMES_KEY = 'aerial:layer-times'
 const LATEST_TTL = 5 * 60 * 1000
-let capabilitiesPromise
+let capabilitiesPromise = null
 
-export function fetchLatestTime(layer = PRECIP_LAYER) {
-  if (!capabilitiesPromise) capabilitiesPromise = readLatestTime(layer)
-  return capabilitiesPromise
+// Every layer the timeline can request, so we can clamp to the shared window.
+const TRACKED_LAYERS = [
+  PRECIP_LAYER,
+  MOTION_LAYER,
+  RAW_LAYER,
+  ...CLOUD_LAYERS.map((layer) => layer.id).filter((id) => id !== 'none' && id !== 'raw_vis06'),
+]
+
+function parseTime(value) {
+  if (!value) return null
+  const time = new Date(value)
+  return Number.isNaN(time.getTime()) ? null : time
 }
 
-function cachedLatestTime(layer) {
+function cachedLayerTimes() {
   try {
-    const value = JSON.parse(localStorage.getItem(LATEST_KEY))
-    if (value?.layer === layer && Date.now() - value.fetchedAt < LATEST_TTL) {
-      return new Date(value.iso)
+    const value = JSON.parse(localStorage.getItem(LAYER_TIMES_KEY))
+    if (!value?.fetchedAt || Date.now() - value.fetchedAt >= LATEST_TTL || !value.times) return null
+    const times = {}
+    for (const [name, entry] of Object.entries(value.times)) {
+      const latest = parseTime(entry.latest)
+      const earliest = parseTime(entry.earliest)
+      if (latest && earliest) times[name] = { latest, earliest }
     }
+    return Object.keys(times).length ? times : null
   } catch {
     // ignore malformed storage
   }
   return null
 }
 
-async function readLatestTime(layer) {
-  const cached = cachedLatestTime(layer)
-  if (cached) return cached
-
+async function readLayerTimes() {
   const url = `${WMS}?service=WMS&version=1.3.0&request=GetCapabilities`
   const response = await fetch(url)
   if (!response.ok) throw new Error(`Capabilities request failed: ${response.status}`)
 
   const doc = new DOMParser().parseFromString(await response.text(), 'text/xml')
-  const layers = [...doc.getElementsByTagName('Layer')]
-  const match = layers.find((node) => {
-    const name = [...node.children].find((c) => c.tagName === 'Name')
-    return name && name.textContent?.trim() === layer
-  })
-  const dimension = match && [...match.children].find(
-    (c) => c.tagName === 'Dimension' && c.getAttribute('name') === 'time',
-  )
-  const value = dimension?.getAttribute('default') || dimension?.textContent?.split('/')[1]
-  if (!value) throw new Error(`No time dimension found for ${layer}`)
-  const time = new Date(value)
-  if (Number.isNaN(time.getTime())) throw new Error(`Unparseable time: ${value}`)
+  const layerNodes = [...doc.getElementsByTagName('Layer')]
+  const times = {}
+  for (const name of TRACKED_LAYERS) {
+    const node = layerNodes.find((candidate) => {
+      const nameNode = [...candidate.children].find((c) => c.tagName === 'Name')
+      return nameNode && nameNode.textContent?.trim() === name
+    })
+    if (!node) continue
+    const dimension = [...node.children].find(
+      (c) => c.tagName === 'Dimension' && c.getAttribute('name') === 'time',
+    )
+    if (!dimension) continue
+    const [startText, endText] = (dimension.textContent || '').trim().split('/')
+    const latest = parseTime(dimension.getAttribute('default') || endText)
+    const earliest = parseTime(startText)
+    if (latest) times[name] = { latest, earliest: earliest || latest }
+  }
+  if (!times[PRECIP_LAYER]) throw new Error(`No time dimension found for ${PRECIP_LAYER}`)
+
   try {
-    localStorage.setItem(LATEST_KEY, JSON.stringify({
-      layer, iso: time.toISOString(), fetchedAt: Date.now(),
+    localStorage.setItem(LAYER_TIMES_KEY, JSON.stringify({
+      fetchedAt: Date.now(),
+      times: Object.fromEntries(
+        Object.entries(times).map(([name, entry]) => [name, {
+          latest: entry.latest.toISOString(),
+          earliest: entry.earliest.toISOString(),
+        }]),
+      ),
     }))
   } catch {
     // storage disabled — one capabilities request per reload is acceptable
   }
-  return time
+  return times
+}
+
+// Returns { [layer]: { latest: Date, earliest: Date } }. `force` bypasses the
+// short-lived localStorage cache so a periodic refresh always hits the network.
+export function fetchLayerTimes({ force = false } = {}) {
+  if (!force) {
+    const cached = cachedLayerTimes()
+    if (cached) return Promise.resolve(cached)
+    if (capabilitiesPromise) return capabilitiesPromise
+  }
+  const promise = readLayerTimes()
+  capabilitiesPromise = promise
+  // A failed fetch must not poison later retries.
+  promise.catch(() => {
+    if (capabilitiesPromise === promise) capabilitiesPromise = null
+  })
+  return promise
 }
 
 export function lonLatToPixel(lon, lat, size = { width: WIDTH, height: HEIGHT }) {

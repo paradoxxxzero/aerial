@@ -1,11 +1,10 @@
 // A deliberately small local nowcast: estimate the mean advection of the
 // cloud field between two consecutive frames, then shift the latest frame.
 // This is an illustration, not a meteorological product.
+// Runs inside motion.worker.js, so it uses OffscreenCanvas rather than a DOM canvas.
 
 function grayscale(image, width, height) {
-  const canvas = document.createElement('canvas')
-  canvas.width = width
-  canvas.height = height
+  const canvas = new OffscreenCanvas(width, height)
   const ctx = canvas.getContext('2d', { willReadFrequently: true })
   ctx.drawImage(image, 0, 0, width, height)
   const { data } = ctx.getImageData(0, 0, width, height)

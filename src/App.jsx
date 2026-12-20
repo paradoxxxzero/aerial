@@ -3,33 +3,41 @@ import {
   BBOX,
   CLOUD_LAYERS,
   DEFAULT_RESOLUTION,
+  MOTION_LAYER,
   PRECIP_LAYER,
   PRECIP_STYLE,
   RAW_LAYER,
   RAW_SIZE,
   RESOLUTIONS,
   STEP_MS,
-  fetchLatestTime,
+  fetchLayerTimes,
   formatTime,
   getLegendUrl,
   getMapUrl,
 } from './lib/wms.js'
 import { clearImageCache, getCacheStats, loadBytes, loadImage } from './lib/imageCache.js'
-import { estimateMotion } from './lib/nowcast.js'
 
-const MAX_BACK = 72 // 12 hours at 10-minute steps
+const MAX_BACK = 72 // 12 hours at 10-minute steps; clamped to the layers' actual extent
 const MAX_FUTURE = 6 // 1 hour ahead
 const MAX_ZOOM = 8
-const MOTION_LAYER = 'mtg_fd:ir105_hrfi' // IR brightness temperature: clouds stand out from terrain
 
 function useImage(url) {
   const [state, setState] = useState({ image: null, error: null })
+  const imageRef = useRef(null)
   useEffect(() => {
     let alive = true
     setState({ image: null, error: null })
     if (!url) return () => { alive = false }
     loadImage(url)
-      .then((image) => alive && setState({ image, error: null }))
+      .then((image) => {
+        if (!alive) return
+        // The previous bitmap is no longer drawn by any effect; release its
+        // memory. Never close in the stale branch — inflight dedup can hand
+        // the same bitmap to a re-run effect (StrictMode).
+        if (imageRef.current && imageRef.current !== image) imageRef.current.close?.()
+        imageRef.current = image
+        setState({ image, error: null })
+      })
       .catch((error) => alive && setState({ image: null, error: error.message }))
     return () => { alive = false }
   }, [url])
@@ -38,8 +46,10 @@ function useImage(url) {
 
 function useRawImage(url, workerRef, requestIdRef) {
   const [state, setState] = useState({ image: null, error: null, pending: false })
+  const imageRef = useRef(null)
   useEffect(() => {
     let alive = true
+    let onMessage = null
     setState({ image: null, error: null, pending: Boolean(url) })
     if (!url) return () => { alive = false }
 
@@ -47,13 +57,15 @@ function useRawImage(url, workerRef, requestIdRef) {
       const worker = workerRef.current
       if (!alive || !worker) return
       const id = ++requestIdRef.current
-      const onMessage = (event) => {
+      onMessage = (event) => {
         if (event.data.id !== id) return
         worker.removeEventListener('message', onMessage)
         if (!alive) return
         if (event.data.error) {
           setState({ image: null, error: event.data.error, pending: false })
         } else {
+          if (imageRef.current && imageRef.current !== event.data.bitmap) imageRef.current.close?.()
+          imageRef.current = event.data.bitmap
           setState({ image: event.data.bitmap, error: null, pending: false })
         }
       }
@@ -63,7 +75,12 @@ function useRawImage(url, workerRef, requestIdRef) {
       if (alive) setState({ image: null, error: error.message, pending: false })
     })
 
-    return () => { alive = false }
+    return () => {
+      alive = false
+      // Detach even if the worker never answers, otherwise switching away
+      // from the raw layer leaks one listener per switch.
+      if (onMessage && workerRef.current) workerRef.current.removeEventListener('message', onMessage)
+    }
   }, [url, workerRef, requestIdRef])
   return state
 }
@@ -72,12 +89,16 @@ export default function App() {
   const canvasRef = useRef(null)
   const frameRef = useRef(null)
   const workerRef = useRef(null)
+  const motionWorkerRef = useRef(null)
   const rawRequestIdRef = useRef(0)
+  const motionRequestIdRef = useRef(0)
   const pointersRef = useRef(new Map())
   const gestureRef = useRef(null)
   const lastTapRef = useRef({ time: 0, x: 0, y: 0 })
+  const tapGuardRef = useRef({ multi: false, moved: false, distance: 0 })
   const zoomAtRef = useRef(() => {})
-  const [latest, setLatest] = useState(null)
+  const [layerTimes, setLayerTimes] = useState(null)
+  const [retryCount, setRetryCount] = useState(0)
   const [bootError, setBootError] = useState('')
   const [offset, setOffset] = useState(0)
   const [future, setFuture] = useState(0)
@@ -110,9 +131,23 @@ export default function App() {
   const mapSize = { width, height }
 
   useEffect(() => {
-    fetchLatestTime()
-      .then(setLatest)
-      .catch((error) => setBootError(error.message))
+    let alive = true
+    setBootError('')
+    fetchLayerTimes()
+      .then((times) => alive && setLayerTimes(times))
+      .catch((error) => alive && setBootError(error.message))
+    return () => { alive = false }
+  }, [retryCount])
+
+  // Keep "now" honest: re-check capabilities every 5 minutes so a newly
+  // ingested frame extends the timeline without a reload.
+  useEffect(() => {
+    const id = setInterval(() => {
+      fetchLayerTimes({ force: true })
+        .then(setLayerTimes)
+        .catch(() => {}) // transient failure — keep the previous values
+    }, 5 * 60 * 1000)
+    return () => clearInterval(id)
   }, [])
 
   useEffect(() => {
@@ -129,6 +164,15 @@ export default function App() {
     return () => {
       worker.terminate()
       workerRef.current = null
+    }
+  }, [])
+
+  useEffect(() => {
+    const worker = new Worker(new URL('./lib/motion.worker.js', import.meta.url), { type: 'module' })
+    motionWorkerRef.current = worker
+    return () => {
+      worker.terminate()
+      motionWorkerRef.current = null
     }
   }, [])
 
@@ -159,11 +203,34 @@ export default function App() {
     setView((current) => clampView(current))
   }, [viewport])
 
+  const latest = layerTimes?.[PRECIP_LAYER]?.latest ?? null
+
+  // Never offer a frame older than the oldest one the visible layers can serve.
+  const isRaw = cloud === 'raw_vis06'
+  let earliestMs = null
+  if (layerTimes) {
+    const candidates = []
+    if (precipOn) candidates.push(PRECIP_LAYER)
+    if (cloud !== 'none') candidates.push(isRaw ? RAW_LAYER : cloud)
+    if (future > 0) candidates.push(MOTION_LAYER)
+    let earliest = Infinity
+    for (const name of candidates) {
+      const entry = layerTimes[name]
+      if (entry?.earliest) earliest = Math.min(earliest, entry.earliest.getTime())
+    }
+    if (Number.isFinite(earliest)) earliestMs = earliest
+  }
+  const maxBack = latest && earliestMs !== null
+    ? Math.max(0, Math.min(MAX_BACK, Math.floor((latest.getTime() - earliestMs) / STEP_MS)))
+    : MAX_BACK
+
+  useEffect(() => {
+    setOffset((value) => Math.min(value, maxBack))
+  }, [maxBack])
+
   const frameTime = latest ? new Date(latest.getTime() - offset * STEP_MS) : null
   const displayTime = frameTime ? new Date(frameTime.getTime() + future * STEP_MS) : null
   const previousTime = frameTime ? new Date(frameTime.getTime() - STEP_MS) : null
-
-  const isRaw = cloud === 'raw_vis06'
   const baseUrl = getMapUrl('backgrounds:ne_background,backgrounds:ne_boundary_lines_land', null, mapSize)
   const cloudUrl = cloud !== 'none' && !isRaw && frameTime ? getMapUrl(cloud, frameTime, mapSize) : null
   const rawUrl = isRaw && frameTime
@@ -180,8 +247,6 @@ export default function App() {
   const clouds = useImage(cloudUrl)
   const raw = useRawImage(rawUrl, workerRef, rawRequestIdRef)
   const precip = useImage(precipUrl)
-  const previous = useImage(previousCloudUrl)
-  const motionCurrent = useImage(motionCurrentUrl)
   const legend = useImage(precipOn ? legendUrl : null)
   const cloudImage = isRaw ? raw.image : clouds.image
 
@@ -189,13 +254,39 @@ export default function App() {
     setCacheStats(getCacheStats())
   }, [base.image, clouds.image, raw.image, precip.image])
 
+  // Motion estimation runs in a worker: the SAD search is ~5M operations and
+  // must not freeze the UI while the "predict" slider is being used.
   useEffect(() => {
-    if (future === 0 || !previous.image || !motionCurrent.image) {
+    if (future === 0 || !previousCloudUrl || !motionCurrentUrl) {
       setMotion(null)
-      return
+      return undefined
     }
-    setMotion(estimateMotion(previous.image, motionCurrent.image))
-  }, [future, previous.image, motionCurrent.image])
+    const worker = motionWorkerRef.current
+    if (!worker) return undefined
+    let alive = true
+    let onMessage = null
+    setMotion(null)
+    Promise.all([loadBytes(previousCloudUrl), loadBytes(motionCurrentUrl)])
+      .then(([previousBuffer, currentBuffer]) => {
+        if (!alive) return
+        const id = ++motionRequestIdRef.current
+        onMessage = (event) => {
+          if (event.data.id !== id) return
+          worker.removeEventListener('message', onMessage)
+          if (!alive) return
+          setMotion(event.data.error
+            ? null
+            : { dx: event.data.dx, dy: event.data.dy, cost: event.data.cost })
+        }
+        worker.addEventListener('message', onMessage)
+        worker.postMessage({ id, previousBuffer, currentBuffer }, [previousBuffer, currentBuffer])
+      })
+      .catch(() => { if (alive) setMotion(null) })
+    return () => {
+      alive = false
+      if (onMessage && motionWorkerRef.current) motionWorkerRef.current.removeEventListener('message', onMessage)
+    }
+  }, [future, previousCloudUrl, motionCurrentUrl])
 
   useEffect(() => {
     const canvas = canvasRef.current
@@ -225,14 +316,14 @@ export default function App() {
 
   useEffect(() => {
     if (!playing) return undefined
-    const id = setInterval(() => setOffset((value) => (value >= MAX_BACK ? 0 : value + 1)), 800)
+    const id = setInterval(() => setOffset((value) => (value >= maxBack ? 0 : value + 1)), 800)
     return () => clearInterval(id)
-  }, [playing])
+  }, [playing, maxBack])
 
   useEffect(() => {
     const onKey = (event) => {
       if (event.target instanceof HTMLInputElement || event.target instanceof HTMLSelectElement) return
-      if (event.key === 'ArrowLeft') setOffset((value) => Math.min(MAX_BACK, value + 1))
+      if (event.key === 'ArrowLeft') setOffset((value) => Math.min(maxBack, value + 1))
       if (event.key === 'ArrowRight') setOffset((value) => Math.max(0, value - 1))
       if (event.code === 'Space') {
         event.preventDefault()
@@ -241,7 +332,7 @@ export default function App() {
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [])
+  }, [maxBack])
 
   function locate() {
     if (!navigator.geolocation) {
@@ -307,7 +398,13 @@ export default function App() {
     } catch {
       // synthetic or already-released pointers are fine to ignore
     }
+    if (pointersRef.current.size === 0) {
+      tapGuardRef.current = { multi: false, moved: false, distance: 0 }
+    }
     pointersRef.current.set(event.pointerId, localPoint(event))
+    // A second finger means this is a multi-touch sequence, even if the
+    // fingers never move (a stationary two-finger tap must not count as a tap).
+    if (pointersRef.current.size >= 2) tapGuardRef.current.multi = true
     gestureRef.current = null
   }
 
@@ -321,10 +418,13 @@ export default function App() {
 
     const previous = pointers.get(event.pointerId)
     pointers.set(event.pointerId, point)
+    const guard = tapGuardRef.current
 
     if (pointers.size === 1) {
       const dx = point.x - previous.x
       const dy = point.y - previous.y
+      guard.distance += Math.hypot(dx, dy)
+      if (guard.distance > 12) guard.moved = true
       if (dx || dy) {
         setView((current) => current.scale === 1
           ? current
@@ -334,6 +434,7 @@ export default function App() {
       return
     }
 
+    guard.multi = true
     const [a, b] = [...pointers.values()].slice(0, 2)
     const centroid = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 }
     const distance = Math.hypot(a.x - b.x, a.y - b.y)
@@ -357,6 +458,12 @@ export default function App() {
     pointersRef.current.delete(event.pointerId)
     gestureRef.current = null
     if (event.pointerType === 'touch' && pointersRef.current.size === 0) {
+      const guard = tapGuardRef.current
+      // A pinch or a drag just happened — the final finger lift is not a tap.
+      if (guard.multi || guard.moved) {
+        lastTapRef.current = { time: 0, x: 0, y: 0 }
+        return
+      }
       const now = Date.now()
       const last = lastTapRef.current
       if (now - last.time < 320 && Math.hypot(point.x - last.x, point.y - last.y) < 24) {
@@ -434,7 +541,12 @@ export default function App() {
               </div>
             )}
             {(imageError || bootError) && (
-              <div className="loading error">{bootError || imageError}</div>
+              <div className="loading error">
+                <span>{bootError || imageError}</span>
+                {bootError && (
+                  <button onClick={() => setRetryCount((value) => value + 1)}>Retry</button>
+                )}
+              </div>
             )}
 
             <div className="zoom-tools" onPointerDown={(event) => event.stopPropagation()}>
@@ -517,15 +629,15 @@ export default function App() {
               <strong>{formatTime(frameTime)}</strong>
               <span>{offset === 0 ? 'NOW' : `−${offset * 10} min`}</span>
             </div>
-            <input className="timeline" type="range" min="0" max={MAX_BACK} value={offset}
+            <input className="timeline" type="range" min="0" max={maxBack} value={offset}
               onChange={(event) => { setOffset(Number(event.target.value)); setPlaying(false) }} />
             <div className="button-row">
-              <button onClick={() => setOffset((value) => Math.min(MAX_BACK, value + 6))}>−1 h</button>
+              <button onClick={() => setOffset((value) => Math.min(maxBack, value + 6))}>−1 h</button>
               <button onClick={() => setOffset((value) => Math.max(0, value - 1))}>◀</button>
               <button className="primary" onClick={() => setPlaying((value) => !value)}>
                 {playing ? 'Pause' : 'Play'}
               </button>
-              <button onClick={() => setOffset((value) => Math.min(MAX_BACK, value + 1))}>▶</button>
+              <button onClick={() => setOffset((value) => Math.min(maxBack, value + 1))}>▶</button>
               <button onClick={() => { setOffset(0); setFuture(0); setPlaying(false) }}>Now</button>
             </div>
             <p className="hint">← / → step · space plays</p>

@@ -106,7 +106,16 @@ button, select, input { font: inherit; }
   font-size: 0.9rem;
   color: #b9c8d4;
 }
-.loading.error { color: #ff9f8f; padding: 2rem; text-align: center; }
+.loading.error {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 0.9rem;
+  color: #ff9f8f;
+  padding: 2rem;
+  text-align: center;
+}
+.loading.error button { flex: 0 0 auto; }
 
 .cursor-mark {
   position: absolute;
