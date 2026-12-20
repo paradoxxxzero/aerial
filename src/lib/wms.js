@@ -17,6 +17,8 @@ export const RESOLUTIONS = [
 export const DEFAULT_RESOLUTION = 'high'
 export const WIDTH = 1600
 export const HEIGHT = 1524
+// Small preview frame shown immediately while the full-resolution frame refines.
+export const PREVIEW_SIZE = { width: 800, height: 762 }
 export const STEP_MS = 10 * 60 * 1000 // MTG FCI cadence
 
 export const RAW_LAYER = 'mtg_fd:vis06_hrfi'

@@ -170,6 +170,19 @@ button, select, input { font: inherit; }
   pointer-events: none;
 }
 
+.refining-badge {
+  position: absolute;
+  left: 12px; bottom: 12px;
+  padding: 0.4rem 0.65rem;
+  border-radius: 6px;
+  background: rgba(10, 16, 22, 0.88);
+  border: 1px solid #35c4b5;
+  color: #9fe8df;
+  font-size: 0.72rem;
+  font-weight: 600;
+  pointer-events: none;
+}
+
 .map-footer {
   display: flex;
   flex-wrap: wrap;

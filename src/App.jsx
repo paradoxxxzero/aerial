@@ -6,6 +6,7 @@ import {
   MOTION_LAYER,
   PRECIP_LAYER,
   PRECIP_STYLE,
+  PREVIEW_SIZE,
   RAW_LAYER,
   RAW_SIZE,
   RESOLUTIONS,
@@ -248,6 +249,12 @@ export default function App() {
   const rawUrl = isRaw && frameTime
     ? getMapUrl(RAW_LAYER, frameTime, { ...RAW_SIZE, format: 'image/geotiff', transparent: false })
     : null
+  // A small preview frame loads in a couple of seconds and is shown immediately;
+  // the full-resolution frame (native grid / GeoTIFF) refines in the background
+  // and swaps in when it arrives, so the map is never blank while waiting.
+  const cloudPreviewUrl = cloud !== 'none' && frameTime
+    ? getMapUrl(isRaw ? RAW_LAYER : cloud, frameTime, PREVIEW_SIZE)
+    : null
   const precipUrl = precipOn && frameTime
     ? getMapUrl(PRECIP_LAYER, frameTime, { ...mapSize, styles: PRECIP_STYLE })
     : null
@@ -260,11 +267,14 @@ export default function App() {
   const raw = useRawImage(rawUrl, workerRef, rawRequestIdRef)
   const precip = useImage(precipUrl)
   const legend = useImage(precipOn ? legendUrl : null)
-  const cloudImage = isRaw ? raw.image : clouds.image
+  const cloudPreview = useImage(cloudPreviewUrl)
+  const fullCloudImage = isRaw ? raw.image : clouds.image
+  const cloudImage = fullCloudImage || cloudPreview.image
+  const refining = cloud !== 'none' && !fullCloudImage && Boolean(cloudPreview.image)
 
   useEffect(() => {
     setCacheStats(getCacheStats())
-  }, [lines.image, clouds.image, raw.image, precip.image])
+  }, [lines.image, clouds.image, raw.image, precip.image, cloudPreview.image])
 
   // Motion estimation runs in a worker: the SAD search is ~5M operations and
   // must not freeze the UI while the "predict" slider is being used.
@@ -588,6 +598,9 @@ export default function App() {
                 Extrapolated · advection {motion.dx >= 0 ? 'E' : 'W'}{Math.abs(motion.dx)} /{' '}
                 {motion.dy >= 0 ? 'S' : 'N'}{Math.abs(motion.dy)} px per frame
               </div>
+            )}
+            {refining && (
+              <div className="refining-badge">Preview · refining to full resolution…</div>
             )}
           </div>
           <div className="map-footer">
