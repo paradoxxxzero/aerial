@@ -322,13 +322,27 @@ export default function App() {
   const legend = useImage(precipOn ? legendUrl : null)
   const cloudPreview = useImage(cloudPreviewUrl)
   const fullCloudImage = isRaw ? raw.image : clouds.image
-  const cloudImage = fullCloudImage || cloudPreview.image
-  const refining = cloud !== 'none' && !fullCloudImage && Boolean(cloudPreview.image)
-  const cloudBlank = cloudImage && cloud !== 'none' ? isBlankImage(cloudImage) : false
+  const selectedImage = fullCloudImage || cloudPreview.image
+  const selectedBlank = selectedImage && cloud !== 'none' ? isBlankImage(selectedImage) : false
+  // Daylight-only layers come back blank at night (or during ingestion gaps).
+  // Fall back to infrared so night still shows cloud structure instead of an
+  // empty backdrop. IR is night-capable, so it never triggers its own fallback.
+  const irFallback = selectedBlank && cloud !== 'none' && cloud !== MOTION_LAYER
+  const irUrl = irFallback && cloudTime
+    ? getMapUrl(MOTION_LAYER, cloudTime, { ...mapSize, format: wmsFormat, transparent: format !== 'jpeg' })
+    : null
+  const irPreviewUrl = irFallback && cloudTime
+    ? getMapUrl(MOTION_LAYER, cloudTime, { ...PREVIEW_SIZE, format: wmsFormat, transparent: format !== 'jpeg' })
+    : null
+  const ir = useImage(irUrl)
+  const irPreview = useImage(irPreviewUrl)
+  const cloudImage = irFallback ? (ir.image || irPreview.image) : selectedImage
+  const refining = cloud !== 'none' && !irFallback && !fullCloudImage && Boolean(cloudPreview.image)
+  const cloudBlank = selectedBlank && !irFallback
 
   useEffect(() => {
     setCacheStats(getCacheStats())
-  }, [lines.image, clouds.image, raw.image, precip.image, cloudPreview.image])
+  }, [lines.image, clouds.image, raw.image, precip.image, cloudPreview.image, ir.image, irPreview.image])
 
   // Motion estimation runs in a worker: the SAD search is ~5M operations and
   // must not freeze the UI while the "predict" slider is being used.
@@ -655,6 +669,9 @@ export default function App() {
             )}
             {refining && (
               <div className="refining-badge">Preview · refining to full resolution…</div>
+            )}
+            {irFallback && (
+              <div className="refining-badge">No daylight imagery — infrared fallback</div>
             )}
             {cloudBlank && (
               <div className="refining-badge">No imagery for this frame — night or gap</div>
