@@ -4,6 +4,9 @@ import {
   CLOUD_GROUPS,
   CLOUD_LAYERS,
   DEFAULT_RESOLUTION,
+  FRANCE_CENTER,
+  MAX_ZOOM,
+  MIN_ZOOM,
   MOTION_LAYER,
   PRECIP_LAYER,
   PRECIP_LEGEND,
@@ -12,46 +15,57 @@ import {
   RAW_LAYER,
   RAW_SIZE,
   RESOLUTIONS,
-  RGB_NATIVE_SIZE,
   STEP_MS,
+  TILE_SIZE,
   fetchLayerTimes,
+  fitZoom,
   formatTime,
   getMapUrl,
   getTileUrl,
-  lonLatToPixel,
-  tileGridForBBox,
-  tileZoomForWidth,
+  normalizeLon,
+  pxPerDeg,
+  tileDegrees,
+  tileRangeForBBox,
+  viewBBox,
 } from './lib/wms.js'
 import { clearImageCache, getCacheStats, loadBytes, loadImage } from './lib/imageCache.js'
 
 const MAX_BACK = 72 // 12 hours at 10-minute steps; clamped to the layers' actual extent
 const MAX_FUTURE = 6 // 1 hour ahead
-const MAX_ZOOM = 8
+const BORDERS_LAYER = 'backgrounds:ne_boundary_lines_land'
 
-// A no-data frame (night for daylight-only layers, or an ingestion gap) comes
-// back blank: transparent in PNG, flat white in JPEG. Detect the flat-white
-// case so we can skip drawing it and let the dark backdrop show, instead of a
-// white field standing in for night.
+// A frame with no usable data comes back either as a flat near-white field
+// (JPEG night / ingestion gap) or — for layers that are not sparse overlays —
+// essentially transparent (PNG night). Detect both so we can skip drawing and
+// fall back to infrared instead of showing a white field or an empty backdrop.
 let blankProbe = null
-function isBlankImage(bitmap) {
+function isBlankImage(bitmap, isOverlay = false) {
   if (!bitmap || typeof OffscreenCanvas === 'undefined') return false
   if (!blankProbe) blankProbe = new OffscreenCanvas(64, 64)
   const ctx = blankProbe.getContext('2d', { willReadFrequently: true })
   ctx.clearRect(0, 0, 64, 64)
   ctx.drawImage(bitmap, 0, 0, 64, 64)
   const { data } = ctx.getImageData(0, 0, 64, 64)
+  const total = 64 * 64
+  let opaque = 0
   const lums = []
   for (let i = 0; i < data.length; i += 4) {
     if (data[i + 3] > 200) {
+      opaque++
       const lum = 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2]
       if (lum > 245) lums.push(lum)
     }
   }
   // Mostly-opaque near-white AND internally flat => a blank frame, not cloud.
-  if (lums.length < 0.6 * 64 * 64) return false
-  const mean = lums.reduce((sum, v) => sum + v, 0) / lums.length
-  const variance = lums.reduce((sum, v) => sum + (v - mean) * (v - mean), 0) / lums.length
-  return Math.sqrt(variance) < 8
+  if (lums.length >= 0.6 * total) {
+    const mean = lums.reduce((sum, v) => sum + v, 0) / lums.length
+    const variance = lums.reduce((sum, v) => sum + (v - mean) * (v - mean), 0) / lums.length
+    if (Math.sqrt(variance) < 8) return true
+  }
+  // Essentially transparent => no imagery (night for daylight-only layers).
+  // Sparse overlays (fire, lightning) are legitimately mostly transparent.
+  if (!isOverlay && opaque < 0.05 * total) return true
+  return false
 }
 
 function useImage(url) {
@@ -117,61 +131,163 @@ function useRawImage(url, workerRef, requestIdRef) {
   }, [url, workerRef, requestIdRef])
   return state
 }
+// Fetches the GWC WMTS tiles covering the current world view and keeps them in a
+// Map keyed by "row:col" (col unwrapped, so the antimeridian wraps seamlessly).
+// Tiles go through plain fetch() — the browser HTTP cache stores them (the server
+// sends max-age=604800) — deliberately bypassing the Cache-API image cache. A tile
+// that fails to load leaves a gap instead of failing the whole layer. `loading`
+// and `allNoData` are derived during render so they always reflect the tiles that
+// are actually present for the visible range.
+function useTileLayer(layer, timeMs, view, viewport, enabled, isOverlay = false) {
+  const tilesRef = useRef(new Map())
+  const [version, setVersion] = useState(0)
+  const rafRef = useRef(0)
+  const mountedRef = useRef(true)
+  const fetchKeyRef = useRef('')
 
-// Fetches the GWC WMTS tiles intersecting the France bbox and stitches them into
-// a single canvas the size of the render target. Tiles go through plain fetch()
-// (browser HTTP cache) rather than the Cache-API image cache, per the tiled mode
-// contract. A tile that fails to load leaves a gap instead of failing the whole
-// mosaic, so one bad frame never blanks the map.
-function useTileMosaic(layer, timeMs, width, height, enabled) {
-  const [state, setState] = useState({ canvas: null, loading: false, error: null })
+  const tileZoom = enabled && layer
+    ? Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, Math.round(view.zoom)))
+    : MIN_ZOOM
+
+  function scheduleFlush() {
+    if (rafRef.current) return
+    rafRef.current = requestAnimationFrame(() => {
+      rafRef.current = 0
+      if (mountedRef.current) setVersion((value) => value + 1)
+    })
+  }
+
   useEffect(() => {
-    let alive = true
-    if (!enabled || !layer || !timeMs) {
-      setState({ canvas: null, loading: false, error: null })
-      return () => { alive = false }
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      if (rafRef.current) cancelAnimationFrame(rafRef.current)
+      for (const { bitmap } of tilesRef.current.values()) bitmap?.close?.()
+      tilesRef.current.clear()
     }
-    const zoom = tileZoomForWidth(width)
-    const grid = tileGridForBBox(BBOX, zoom)
-    const canvas = new OffscreenCanvas(width, height)
-    const ctx = canvas.getContext('2d')
-    const jobs = []
-    for (let row = grid.row0; row <= grid.row1; row++) {
-      for (let col = grid.col0; col <= grid.col1; col++) {
-        const url = getTileUrl(layer, new Date(timeMs), zoom, row, col)
-        jobs.push(
-          fetch(url)
-            .then((response) => {
-              if (!response.ok) throw new Error(`Tile ${response.status}`)
-              return response.blob()
-            })
-            .then((blob) => createImageBitmap(blob))
-            .then((bitmap) => {
-              if (!alive) {
-                bitmap.close?.()
-                return
-              }
-              // Map the tile's lon/lat corners onto the canvas and stretch the
-              // 256px tile into that rectangle; tiles outside the bbox are
-              // clipped by the canvas bounds.
-              const lon0 = -180 + col * grid.deg
-              const latNorth = 90 - row * grid.deg
-              const a = lonLatToPixel(lon0, latNorth, { width, height })
-              const b = lonLatToPixel(lon0 + grid.deg, latNorth - grid.deg, { width, height })
-              ctx.drawImage(bitmap, a.x, a.y, b.x - a.x, b.y - a.y)
-              bitmap.close?.()
-            })
-            .catch(() => {}),
-        )
+  }, [])
+
+  useEffect(() => {
+    if (!enabled || !layer || !viewport.width || !viewport.height) return
+    const key = `${layer}|${timeMs ?? ''}|${tileZoom}`
+    if (fetchKeyRef.current !== key) {
+      // Layer, time or tile zoom changed: every cached tile is stale.
+      for (const { bitmap } of tilesRef.current.values()) bitmap?.close?.()
+      tilesRef.current.clear()
+      fetchKeyRef.current = key
+      scheduleFlush()
+    }
+    const range = tileRangeForBBox(viewBBox(view, viewport), tileZoom, 1)
+    // Evict tiles that fell outside the (margin-expanded) visible range.
+    for (const [tileKey, { bitmap }] of tilesRef.current) {
+      const [row, col] = tileKey.split(':').map(Number)
+      if (row < range.row0 || row > range.row1 || col < range.col0 || col > range.col1) {
+        bitmap?.close?.()
+        tilesRef.current.delete(tileKey)
+        scheduleFlush()
       }
     }
-    setState({ canvas: null, loading: true, error: null })
-    Promise.all(jobs).then(() => {
-      if (alive) setState({ canvas, loading: false, error: null })
-    })
-    return () => { alive = false }
-  }, [layer, timeMs, width, height, enabled])
-  return state
+    for (let row = range.row0; row <= range.row1; row++) {
+      for (let col = range.col0; col <= range.col1; col++) {
+        const tileKey = `${row}:${col}`
+        if (tilesRef.current.has(tileKey)) continue
+        // Wrap the column for the request; the key keeps the unwrapped column so
+        // the tile is drawn at the correct position across the antimeridian.
+        const urlCol = ((col % range.cols) + range.cols) % range.cols
+        const url = getTileUrl(layer, timeMs ? new Date(timeMs) : null, tileZoom, row, urlCol)
+        fetch(url)
+          .then((response) => {
+            if (!response.ok) throw new Error(`Tile ${response.status}`)
+            return response.blob()
+          })
+          .then((blob) => createImageBitmap(blob))
+          .then((bitmap) => {
+            if (!mountedRef.current) {
+              bitmap.close?.()
+              return
+            }
+            tilesRef.current.set(tileKey, { bitmap, noData: isBlankImage(bitmap, isOverlay) })
+            scheduleFlush()
+          })
+          .catch(() => {
+            // Record the failure so the derived `loading` resolves instead of
+            // waiting forever on a tile that will never arrive (e.g. 404 outside
+            // the satellite disk). Not retried within the same layer/time/zoom.
+            if (!mountedRef.current) return
+            tilesRef.current.set(tileKey, { bitmap: null, noData: true })
+            scheduleFlush()
+          })
+      }
+    }
+  }, [layer, timeMs, tileZoom, view.lon, view.lat, viewport.width, viewport.height, enabled])
+
+  // Derive loading / all-no-data from the tiles actually present for the visible
+  // range (no margin: the visible area is what must be ready).
+  let loading = false
+  let allNoData = false
+  if (enabled && layer && viewport.width && viewport.height) {
+    const range = tileRangeForBBox(viewBBox(view, viewport), tileZoom, 0)
+    let present = 0
+    let noData = 0
+    for (let row = range.row0; row <= range.row1; row++) {
+      for (let col = range.col0; col <= range.col1; col++) {
+        const tile = tilesRef.current.get(`${row}:${col}`)
+        if (tile) {
+          present++
+          if (tile.noData) noData++
+        } else {
+          loading = true
+        }
+      }
+    }
+    allNoData = present > 0 && noData === present
+  }
+
+  return { tiles: tilesRef.current, version, loading, allNoData }
+}
+
+// Isotropic equirectangular projection helpers. Equal pixels per degree of
+// longitude and latitude, so square GWC tiles and the satellite imagery are never
+// stretched. `view.lon` is kept un-wrapped while interacting; only display values
+// are normalised.
+function projectPoint(lon, lat, view, viewport) {
+  const ppd = pxPerDeg(view.zoom)
+  return {
+    left: viewport.width / 2 + normalizeLon(lon - view.lon) * ppd,
+    top: viewport.height / 2 + (view.lat - lat) * ppd,
+  }
+}
+
+function drawImageAtBBox(ctx, image, bbox, view, viewport, dx, dy, alpha) {
+  const ppd = pxPerDeg(view.zoom)
+  const x0 = viewport.width / 2 + (bbox[0] - view.lon) * ppd + dx
+  const y0 = viewport.height / 2 + (view.lat - bbox[3]) * ppd + dy
+  const x1 = viewport.width / 2 + (bbox[2] - view.lon) * ppd + dx
+  const y1 = viewport.height / 2 + (view.lat - bbox[1]) * ppd + dy
+  ctx.save()
+  ctx.globalAlpha = alpha
+  ctx.drawImage(image, x0, y0, x1 - x0, y1 - y0)
+  ctx.restore()
+}
+
+function drawTiles(ctx, tiles, view, viewport, dx, dy, alpha) {
+  const ppd = pxPerDeg(view.zoom)
+  const tileZoom = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, Math.round(view.zoom)))
+  const deg = tileDegrees(tileZoom)
+  const size = TILE_SIZE * 2 ** (view.zoom - tileZoom)
+  ctx.save()
+  ctx.globalAlpha = alpha
+  for (const [tileKey, { bitmap }] of tiles) {
+    if (!bitmap) continue
+    const [row, col] = tileKey.split(':').map(Number)
+    const x = viewport.width / 2 + (-180 + col * deg - view.lon) * ppd + dx
+    const y = viewport.height / 2 + (view.lat - (90 - row * deg)) * ppd + dy
+    if (x + size < 0 || x > viewport.width || y + size < 0 || y > viewport.height) continue
+    // Sample a half-pixel margin beyond each edge (clamped to the tile border) so
+    // fractional tile positions do not leave hairline seams between neighbours.
+    ctx.drawImage(bitmap, -0.5, -0.5, bitmap.width + 1, bitmap.height + 1, x, y, size, size)
+  }
+  ctx.restore()
 }
 
 export default function App() {
@@ -186,6 +302,9 @@ export default function App() {
   const lastTapRef = useRef({ time: 0, x: 0, y: 0 })
   const tapGuardRef = useRef({ multi: false, moved: false, distance: 0 })
   const zoomAtRef = useRef(() => {})
+  const viewRef = useRef(null)
+  const viewportRef = useRef({ width: 0, height: 0 })
+  const userMovedRef = useRef(false)
   const [layerTimes, setLayerTimes] = useState(null)
   const [retryCount, setRetryCount] = useState(0)
   const [bootError, setBootError] = useState('')
@@ -218,8 +337,9 @@ export default function App() {
       return 'png'
     }
   })
-  // Tiled mode renders the cloud layer from GWC WMTS tiles instead of one big
-  // WMS frame, sidestepping the WMS rate limit. Persisted like the other prefs.
+  // Tiled mode renders cloud, precipitation and borders from GWC WMTS tiles on a
+  // real slippy-map world view instead of one big WMS frame. Persisted like the
+  // other prefs.
   const [tiled, setTiled] = useState(() => {
     try {
       return localStorage.getItem('aerial:tiled') === '1'
@@ -229,7 +349,16 @@ export default function App() {
   })
   const [cacheStats, setCacheStats] = useState(() => getCacheStats())
   const [viewport, setViewport] = useState({ width: 0, height: 0 })
-  const [view, setView] = useState({ scale: 1, x: 0, y: 0 })
+  // World view: centre lon/lat (lon kept un-wrapped while panning) + zoom.
+  const [view, setView] = useState({ lon: FRANCE_CENTER.lon, lat: FRANCE_CENTER.lat, zoom: 5 })
+  // Geographic window the WMS frames in full mode were fetched for. Panning does
+  // not change it (no request per pan); the "Load frame" button re-snapshots it.
+  const [frameBBox, setFrameBBox] = useState(null)
+  // Latched infrared fallback for tile mode (set when every cloud tile is empty).
+  const [tileIrFallback, setTileIrFallback] = useState(false)
+
+  viewRef.current = view
+  viewportRef.current = viewport
 
   const resolution = RESOLUTIONS.find((item) => item.id === resolutionId) || RESOLUTIONS[1]
   const { width, height } = resolution
@@ -239,7 +368,6 @@ export default function App() {
   const wmsFormat = format === 'jpeg' ? 'image/jpeg' : 'image/png'
   // Hazard overlays (fire, lightning) are sparse and mostly transparent, so they
   // need an alpha channel: always render them as PNG, even when JPEG is selected.
-  // (JPEG would composite the empty areas onto white and read as a blank frame.)
   const cloudDef = CLOUD_LAYERS.find((layer) => layer.id === cloud)
   const bgFormat = cloudDef?.overlay ? 'image/png' : wmsFormat
   const bgTransparent = cloudDef?.overlay ? true : format !== 'jpeg'
@@ -329,8 +457,14 @@ export default function App() {
     return () => element.removeEventListener('wheel', onWheel)
   }, [])
 
+  // Centre on France at the zoom that fits it. The first ResizeObserver fires can
+  // catch an intermediate layout, so keep re-fitting until the user pans or zooms.
   useEffect(() => {
-    setView((current) => clampView(current))
+    if (userMovedRef.current || !viewport.width || !viewport.height) return
+    const fit = { lon: FRANCE_CENTER.lon, lat: FRANCE_CENTER.lat, zoom: fitZoom(BBOX, viewport) }
+    viewRef.current = fit
+    setView(fit)
+    setFrameBBox((current) => current ?? viewBBox(fit, viewport))
   }, [viewport])
 
   const latest = layerTimes?.[PRECIP_LAYER]?.latest ?? null
@@ -358,80 +492,150 @@ export default function App() {
     setOffset((value) => Math.min(value, maxBack))
   }, [maxBack])
 
-  // The raw layer and the detail-rich RGB composites are fetched on their native
-  // grids; render the canvas at least that large so the selector resolution never
-  // downscales the detail away.
-  const nativeSize = isRaw ? RAW_SIZE : RGB_NATIVE_SIZE[cloud] || null
-  const canvasWidth = nativeSize ? Math.max(width, nativeSize.width) : width
-  const canvasHeight = nativeSize ? Math.max(height, nativeSize.height) : height
-
   const frameTime = latest ? new Date(latest.getTime() - offset * STEP_MS) : null
   const displayTime = frameTime ? new Date(frameTime.getTime() + future * STEP_MS) : null
   const previousTime = frameTime ? new Date(frameTime.getTime() - STEP_MS) : null
   // The cloud layer can lag the precipitation layer's latest frame. Requesting a
-  // time it doesn't serve returns a blank image — transparent in PNG (shows the
-  // dark backdrop) but opaque white in JPEG. Clamp the cloud request to the
+  // time it doesn't serve returns a blank image. Clamp the cloud request to the
   // newest frame the cloud layer actually has.
   const cloudLayerName = isRaw ? RAW_LAYER : cloud
   const cloudLatest = layerTimes?.[cloudLayerName]?.latest ?? null
   const cloudTime = frameTime && cloudLatest && frameTime.getTime() > cloudLatest.getTime()
     ? cloudLatest
     : frameTime
-  // The satellite image is the background now; borders are a thin overlay on top.
-  // Fetched at canvas size so the lines stay crisp at any render resolution.
-  const linesUrl = getMapUrl('backgrounds:ne_boundary_lines_land', null, { width: canvasWidth, height: canvasHeight })
-  const cloudUrl = cloud !== 'none' && !isRaw && !tiled && cloudTime
-    ? getMapUrl(cloud, cloudTime, { ...(RGB_NATIVE_SIZE[cloud] || mapSize), format: bgFormat, transparent: bgTransparent })
+
+  // WMS fetch geometry: the frame covers frameBBox at the viewport's aspect so it
+  // is never stretched when drawn through the isotropic projection.
+  const frameLonSpan = frameBBox ? Math.max(1e-6, frameBBox[2] - frameBBox[0]) : BBOX[2] - BBOX[0]
+  const frameLatSpan = frameBBox ? Math.max(1e-6, frameBBox[3] - frameBBox[1]) : BBOX[3] - BBOX[1]
+  const fetchWidth = width
+  const fetchHeight = Math.max(1, Math.round((width * frameLatSpan) / frameLonSpan))
+  const previewWidth = Math.min(width, PREVIEW_SIZE.width)
+  const previewHeight = Math.max(1, Math.round((previewWidth * frameLatSpan) / frameLonSpan))
+  // CRS:84 wants lon/lat; clamp to the globe for the request (the FCI data sits
+  // well inside, so this only matters if the user loads a view across the edge).
+  const wmsBBox = frameBBox
+    ? [
+        Math.max(-180, Math.min(180, frameBBox[0])),
+        Math.max(-90, Math.min(90, frameBBox[1])),
+        Math.max(-180, Math.min(180, frameBBox[2])),
+        Math.max(-90, Math.min(90, frameBBox[3])),
+      ]
+    : null
+
+  const linesUrl = !tiled && wmsBBox
+    ? getMapUrl(BORDERS_LAYER, null, { bbox: wmsBBox, width: fetchWidth, height: fetchHeight })
+    : null
+  const cloudUrl = !tiled && !isRaw && wmsBBox && cloud !== 'none' && cloudTime
+    ? getMapUrl(cloud, cloudTime, {
+        bbox: wmsBBox,
+        width: fetchWidth,
+        height: fetchHeight,
+        format: bgFormat,
+        transparent: bgTransparent,
+      })
     : null
   const rawUrl = isRaw && cloudTime
     ? getMapUrl(RAW_LAYER, cloudTime, { ...RAW_SIZE, format: 'image/geotiff', transparent: false })
     : null
   // A small preview frame loads in a couple of seconds and is shown immediately;
-  // the full-resolution frame (native grid / GeoTIFF) refines in the background
-  // and swaps in when it arrives, so the map is never blank while waiting.
-  const cloudPreviewUrl = cloud !== 'none' && cloudTime && !(tiled && !isRaw)
-    ? getMapUrl(isRaw ? RAW_LAYER : cloud, cloudTime, { ...PREVIEW_SIZE, format: wmsFormat, transparent: format !== 'jpeg' })
+  // the full-resolution frame refines in the background and swaps in when it
+  // arrives, so the map is never blank while waiting.
+  const cloudPreviewUrl = !tiled && wmsBBox && cloud !== 'none' && cloudTime
+    ? getMapUrl(isRaw ? RAW_LAYER : cloud, cloudTime, {
+        bbox: wmsBBox,
+        width: previewWidth,
+        height: previewHeight,
+        format: wmsFormat,
+        transparent: format !== 'jpeg',
+      })
     : null
-  const precipUrl = precipOn && frameTime
-    ? getMapUrl(PRECIP_LAYER, frameTime, { ...mapSize, styles: PRECIP_STYLE })
+  const precipUrl = !tiled && precipOn && frameTime && wmsBBox
+    ? getMapUrl(PRECIP_LAYER, frameTime, { bbox: wmsBBox, width: fetchWidth, height: fetchHeight, styles: PRECIP_STYLE })
     : null
+  // Motion frames stay on the France bbox (a fixed reference) so panning never
+  // triggers extra WMS requests; the pixel offset is converted to degrees below.
   const motionCurrentUrl = future > 0 && frameTime ? getMapUrl(MOTION_LAYER, frameTime, mapSize) : null
   const previousCloudUrl = future > 0 && previousTime ? getMapUrl(MOTION_LAYER, previousTime, mapSize) : null
 
-  // Tiled mode swaps the single WMS cloud frame for a GWC tile mosaic. The raw
-  // layer is processed locally from a GeoTIFF, so it never uses tiles.
-  const tilesEnabled = tiled && !isRaw && cloud !== 'none'
-  const tileMosaic = useTileMosaic(
-    tilesEnabled ? cloud : null,
+  // Tile mode: cloud (or IR fallback), precipitation and borders all become tiles.
+  // The raw layer is processed locally from a GeoTIFF, so it never uses tiles.
+  const tilesCloudLayer = tiled && !isRaw && cloud !== 'none'
+    ? (tileIrFallback ? MOTION_LAYER : cloud)
+    : null
+  const cloudTiles = useTileLayer(
+    tilesCloudLayer,
     cloudTime ? cloudTime.getTime() : null,
-    canvasWidth,
-    canvasHeight,
-    tilesEnabled,
+    view,
+    viewport,
+    Boolean(tilesCloudLayer),
+    Boolean(cloudDef?.overlay),
   )
+  const precipTiles = useTileLayer(
+    tiled && precipOn ? PRECIP_LAYER : null,
+    frameTime ? frameTime.getTime() : null,
+    view,
+    viewport,
+    tiled && precipOn,
+    false,
+  )
+  const linesTiles = useTileLayer(
+    tiled ? BORDERS_LAYER : null,
+    null,
+    view,
+    viewport,
+    tiled,
+    false,
+  )
+
   const lines = useImage(linesUrl)
   const clouds = useImage(cloudUrl)
   const raw = useRawImage(rawUrl, workerRef, rawRequestIdRef)
   const precip = useImage(precipUrl)
   const cloudPreview = useImage(cloudPreviewUrl)
-  const fullCloudImage = isRaw ? raw.image : (tiled ? tileMosaic.canvas : clouds.image)
-  const tilesLoading = tilesEnabled && tileMosaic.loading
+
+  // Full-mode cloud image and blank detection.
+  const fullCloudImage = isRaw ? raw.image : clouds.image
   const selectedImage = fullCloudImage || cloudPreview.image
-  const selectedBlank = selectedImage && cloud !== 'none' ? isBlankImage(selectedImage) : false
-  // Daylight-only layers come back blank at night (or during ingestion gaps).
-  // Fall back to infrared so night still shows cloud structure instead of an
-  // empty backdrop. IR is night-capable, so it never triggers its own fallback.
-  const irFallback = selectedBlank && cloud !== 'none' && cloud !== MOTION_LAYER
-  const irUrl = irFallback && cloudTime
-    ? getMapUrl(MOTION_LAYER, cloudTime, { ...mapSize, format: wmsFormat, transparent: format !== 'jpeg' })
+  const selectedBlank = !tiled && selectedImage && cloud !== 'none'
+    ? isBlankImage(selectedImage, cloudDef?.overlay)
+    : false
+  const fullModeIrFallback = !tiled && selectedBlank && cloud !== 'none' && cloud !== MOTION_LAYER
+  const irFallback = tiled ? tileIrFallback : fullModeIrFallback
+  const irUrl = !tiled && fullModeIrFallback && cloudTime && wmsBBox
+    ? getMapUrl(MOTION_LAYER, cloudTime, {
+        bbox: wmsBBox,
+        width: fetchWidth,
+        height: fetchHeight,
+        format: wmsFormat,
+        transparent: format !== 'jpeg',
+      })
     : null
-  const irPreviewUrl = irFallback && cloudTime
-    ? getMapUrl(MOTION_LAYER, cloudTime, { ...PREVIEW_SIZE, format: wmsFormat, transparent: format !== 'jpeg' })
+  const irPreviewUrl = !tiled && fullModeIrFallback && cloudTime && wmsBBox
+    ? getMapUrl(MOTION_LAYER, cloudTime, {
+        bbox: wmsBBox,
+        width: previewWidth,
+        height: previewHeight,
+        format: wmsFormat,
+        transparent: format !== 'jpeg',
+      })
     : null
   const ir = useImage(irUrl)
   const irPreview = useImage(irPreviewUrl)
-  const cloudImage = irFallback ? (ir.image || irPreview.image) : selectedImage
-  const refining = cloud !== 'none' && !irFallback && !fullCloudImage && Boolean(cloudPreview.image)
-  const cloudBlank = selectedBlank && !irFallback
+  const cloudImage = !tiled && irFallback ? (ir.image || irPreview.image) : selectedImage
+  const refining = !tiled && cloud !== 'none' && !irFallback && !fullCloudImage && Boolean(cloudPreview.image)
+  const cloudBlank = !tiled && selectedBlank && !fullModeIrFallback
+
+  // Reset the latched tile fallback when the layer or time changes, then re-latch
+  // it once the new cloud tiles have all loaded and are all empty.
+  useEffect(() => {
+    setTileIrFallback(false)
+  }, [cloud, cloudTime?.getTime()])
+  useEffect(() => {
+    if (!tiled || isRaw || cloud === 'none' || cloud === MOTION_LAYER || cloudDef?.overlay) return
+    if (tileIrFallback) return
+    if (!cloudTiles.loading && cloudTiles.allNoData) setTileIrFallback(true)
+  }, [tiled, isRaw, cloud, cloudDef?.overlay, tileIrFallback, cloudTiles.loading, cloudTiles.allNoData])
 
   useEffect(() => {
     setCacheStats(getCacheStats())
@@ -471,37 +675,59 @@ export default function App() {
     }
   }, [future, previousCloudUrl, motionCurrentUrl])
 
+  // Draw the world: cloud, precipitation and borders through the isotropic
+  // projection. Tile mode paints GWC tiles; full mode paints the WMS/raw frames
+  // at their geographic bbox. The motion offset is a geographic shift (degrees)
+  // scaled to the current zoom, so extrapolation works at any pan/zoom.
   useEffect(() => {
     const canvas = canvasRef.current
-    if (!canvas) return
+    if (!canvas || !viewport.width || !viewport.height) return
+    const dpr = Math.min(window.devicePixelRatio || 1, 2)
+    const cw = Math.round(viewport.width * dpr)
+    const ch = Math.round(viewport.height * dpr)
+    if (canvas.width !== cw) canvas.width = cw
+    if (canvas.height !== ch) canvas.height = ch
     const ctx = canvas.getContext('2d')
-    ctx.clearRect(0, 0, canvasWidth, canvasHeight)
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
+    ctx.clearRect(0, 0, viewport.width, viewport.height)
 
+    const ppd = pxPerDeg(view.zoom)
     const steps = future > 0 && motion ? future : 0
-    // Motion offsets are in IR-frame pixels (fetched at mapSize); scale them to
-    // the canvas resolution, which can be larger when the raw layer is active.
-    const scaleX = canvasWidth / mapSize.width
-    const scaleY = canvasHeight / mapSize.height
-    const dx = steps ? motion.dx * steps * scaleX : 0
-    const dy = steps ? motion.dy * steps * scaleY : 0
+    // Motion offsets are in France-bbox IR-frame pixels; convert to degrees, then
+    // to screen pixels at the current zoom.
+    const dxDeg = steps ? (motion.dx * steps * (BBOX[2] - BBOX[0])) / width : 0
+    const dyDeg = steps ? (motion.dy * steps * (BBOX[3] - BBOX[1])) / height : 0
+    const shiftX = dxDeg * ppd
+    const shiftY = dyDeg * ppd
     const fade = steps ? Math.pow(0.92, steps) : 1
 
-    if (cloudImage && cloud !== 'none' && !cloudBlank) {
-      ctx.save()
-      ctx.globalAlpha = cloudOpacity * fade
-      ctx.drawImage(cloudImage, dx, dy, canvasWidth, canvasHeight)
-      ctx.restore()
+    if (isRaw) {
+      if (raw.image) drawImageAtBBox(ctx, raw.image, BBOX, view, viewport, shiftX, shiftY, cloudOpacity * fade)
+    } else if (tiled && cloud !== 'none') {
+      drawTiles(ctx, cloudTiles.tiles, view, viewport, shiftX, shiftY, cloudOpacity * fade)
+    } else if (cloud !== 'none' && !cloudBlank && cloudImage) {
+      const bbox = isRaw ? BBOX : frameBBox
+      if (bbox) drawImageAtBBox(ctx, cloudImage, bbox, view, viewport, shiftX, shiftY, cloudOpacity * fade)
     }
-    if (precip.image && precipOn) {
-      ctx.save()
-      ctx.globalAlpha = precipOpacity * fade
-      ctx.drawImage(precip.image, dx, dy, canvasWidth, canvasHeight)
-      ctx.restore()
+    if (precipOn) {
+      if (tiled) {
+        drawTiles(ctx, precipTiles.tiles, view, viewport, shiftX, shiftY, precipOpacity * fade)
+      } else if (precip.image && frameBBox) {
+        drawImageAtBBox(ctx, precip.image, frameBBox, view, viewport, shiftX, shiftY, precipOpacity * fade)
+      }
     }
-    if (lines.image) {
-      ctx.drawImage(lines.image, 0, 0, canvasWidth, canvasHeight)
+    if (tiled) {
+      drawTiles(ctx, linesTiles.tiles, view, viewport, 0, 0, 1)
+    } else if (lines.image && frameBBox) {
+      drawImageAtBBox(ctx, lines.image, frameBBox, view, viewport, 0, 0, 1)
     }
-  }, [lines.image, cloudImage, cloudBlank, precip.image, cloud, cloudOpacity, precipOpacity, future, motion, canvasWidth, canvasHeight])
+  }, [
+    cloudTiles.version, precipTiles.version, linesTiles.version,
+    cloudTiles.tiles, precipTiles.tiles, linesTiles.tiles,
+    lines.image, cloudImage, cloudBlank, precip.image, raw.image,
+    view.lon, view.lat, view.zoom, viewport.width, viewport.height,
+    cloud, cloudOpacity, precipOpacity, precipOn, future, motion, tiled, isRaw, frameBBox, width, height,
+  ])
 
   useEffect(() => {
     if (!playing) return undefined
@@ -539,28 +765,52 @@ export default function App() {
     )
   }
 
+  // Latitude is clamped to the globe; longitude is left free so the world wraps
+  // horizontally (tiles wrap via modulo, the projection stays continuous).
   function clampView(next) {
-    const scale = Math.min(MAX_ZOOM, Math.max(1, next.scale))
-    return {
-      scale,
-      x: Math.min(0, Math.max(viewport.width * (1 - scale), next.x)),
-      y: Math.min(0, Math.max(viewport.height * (1 - scale), next.y)),
-    }
+    const zoom = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, next.zoom))
+    const lat = Math.min(90, Math.max(-90, next.lat))
+    return { lon: next.lon, lat, zoom }
   }
 
+  // Zoom about a screen point, keeping the world under that point fixed.
   function zoomAt(fx, fy, factor) {
+    userMovedRef.current = true
     setView((current) => {
-      const scale = Math.min(MAX_ZOOM, Math.max(1, current.scale * factor))
-      if (scale === current.scale) return current
-      const ratio = scale / current.scale
+      const vp = viewportRef.current
+      if (!vp.width || !vp.height) return current
+      const newZoom = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, current.zoom + Math.log2(factor)))
+      if (newZoom === current.zoom) return current
+      const ppd0 = pxPerDeg(current.zoom)
+      const ppd1 = pxPerDeg(newZoom)
+      const lonC = current.lon + (fx - vp.width / 2) / ppd0
+      const latC = current.lat - (fy - vp.height / 2) / ppd0
       return clampView({
-        scale,
-        x: fx - (fx - current.x) * ratio,
-        y: fy - (fy - current.y) * ratio,
+        lon: lonC - (fx - vp.width / 2) / ppd1,
+        lat: latC + (fy - vp.height / 2) / ppd1,
+        zoom: newZoom,
       })
     })
   }
   zoomAtRef.current = zoomAt
+
+  function resetView() {
+    const vp = viewportRef.current
+    const fit = {
+      lon: FRANCE_CENTER.lon,
+      lat: FRANCE_CENTER.lat,
+      zoom: vp.width && vp.height ? fitZoom(BBOX, vp) : 5,
+    }
+    viewRef.current = fit
+    setView(fit)
+  }
+
+  // Re-snapshot the WMS frame window to the current view (the "Load frame" button).
+  function loadFrame() {
+    const vp = viewportRef.current
+    if (!vp.width || !vp.height) return
+    setFrameBBox(viewBBox(viewRef.current, vp))
+  }
 
   function localPoint(event) {
     const rect = frameRef.current.getBoundingClientRect()
@@ -568,16 +818,12 @@ export default function App() {
   }
 
   function updateCursor(point) {
-    if (!viewport.width || !viewport.height) return
-    const u = (point.x - view.x) / (view.scale * viewport.width)
-    const v = (point.y - view.y) / (view.scale * viewport.height)
-    const lon = BBOX[0] + u * (BBOX[2] - BBOX[0])
-    const lat = BBOX[3] - v * (BBOX[3] - BBOX[1])
-    setCursor(
-      lon >= BBOX[0] && lon <= BBOX[2] && lat >= BBOX[1] && lat <= BBOX[3]
-        ? { lon, lat }
-        : null,
-    )
+    const vp = viewportRef.current
+    if (!vp.width || !vp.height) return
+    const ppd = pxPerDeg(viewRef.current.zoom)
+    const lon = viewRef.current.lon + (point.x - vp.width / 2) / ppd
+    const lat = viewRef.current.lat - (point.y - vp.height / 2) / ppd
+    setCursor({ x: point.x, y: point.y, lon: normalizeLon(lon), lat: Math.min(90, Math.max(-90, lat)) })
   }
 
   function onPointerDown(event) {
@@ -615,9 +861,13 @@ export default function App() {
       guard.distance += Math.hypot(dx, dy)
       if (guard.distance > 12) guard.moved = true
       if (dx || dy) {
-        setView((current) => current.scale === 1
-          ? current
-          : clampView({ ...current, x: current.x + dx, y: current.y + dy }))
+        userMovedRef.current = true
+        const ppd = pxPerDeg(viewRef.current.zoom)
+        setView((current) => clampView({
+          ...current,
+          lon: current.lon - dx / ppd,
+          lat: current.lat + dy / ppd,
+        }))
       }
       if (event.pointerType === 'mouse') updateCursor(point)
       return
@@ -629,15 +879,7 @@ export default function App() {
     const distance = Math.hypot(a.x - b.x, a.y - b.y)
     const gesture = gestureRef.current
     if (gesture && gesture.distance > 0) {
-      setView((current) => {
-        const scale = Math.min(MAX_ZOOM, Math.max(1, current.scale * (distance / gesture.distance)))
-        const ratio = scale / current.scale
-        return clampView({
-          scale,
-          x: centroid.x - (gesture.centroid.x - current.x) * ratio,
-          y: centroid.y - (gesture.centroid.y - current.y) * ratio,
-        })
-      })
+      zoomAt(centroid.x, centroid.y, distance / gesture.distance)
     }
     gestureRef.current = { centroid, distance }
   }
@@ -664,19 +906,22 @@ export default function App() {
     }
   }
 
-  function screenPosition(lon, lat) {
-    const u = (lon - BBOX[0]) / (BBOX[2] - BBOX[0])
-    const v = (BBOX[3] - lat) / (BBOX[3] - BBOX[1])
-    return {
-      left: view.x + u * viewport.width * view.scale,
-      top: view.y + v * viewport.height * view.scale,
-    }
-  }
+  const locationPoint = location ? projectPoint(location.lon, location.lat, view, viewport) : null
 
-  const ready = (cloud === 'none' || cloudImage) && (!precipOn || precip.image)
+  // The loaded WMS frame no longer covers the current view (the user panned away).
+  const frameStale = !tiled && frameBBox && viewport.width > 0 && (() => {
+    const cur = viewBBox(view, viewport)
+    const tolX = (frameBBox[2] - frameBBox[0]) * 0.02
+    const tolY = (frameBBox[3] - frameBBox[1]) * 0.02
+    return cur[0] < frameBBox[0] - tolX || cur[1] < frameBBox[1] - tolY
+      || cur[2] > frameBBox[2] + tolX || cur[3] > frameBBox[3] + tolY
+  })()
+
+  const tilesLoading = tiled && (cloudTiles.loading || (precipOn && precipTiles.loading) || linesTiles.loading)
+  const ready = tiled
+    ? !tilesLoading
+    : (cloud === 'none' || Boolean(cloudImage)) && (!precipOn || Boolean(precip.image))
   const imageError = (isRaw ? raw.error : clouds.error) || precip.error
-  const locationPoint = location ? screenPosition(location.lon, location.lat) : null
-  const cursorPoint = cursor ? screenPosition(cursor.lon, cursor.lat) : null
 
   return (
     <div className="app">
@@ -716,17 +961,12 @@ export default function App() {
               zoomAt(point.x, point.y, 2)
             }}
           >
-            <div
-              className="map-content"
-              style={{ transform: `translate(${view.x}px, ${view.y}px) scale(${view.scale})` }}
-            >
-              <canvas ref={canvasRef} width={canvasWidth} height={canvasHeight} />
-            </div>
+            <canvas ref={canvasRef} className="map-canvas" />
             {!ready && !imageError && !bootError && (
               <div className="loading">
                 {isRaw && raw.pending
                   ? 'Fetching and rendering native-resolution frame — first load can take ~40 s…'
-                  : 'Loading satellite frames…'}
+                  : tiled ? 'Loading satellite tiles…' : 'Loading satellite frames…'}
               </div>
             )}
             {(imageError || bootError) && (
@@ -738,15 +978,23 @@ export default function App() {
               </div>
             )}
 
+            {!tiled && (
+              <div className="load-tools" onPointerDown={(event) => event.stopPropagation()}>
+                <button className={frameStale ? 'stale' : ''} onClick={loadFrame} disabled={!frameBBox}>
+                  {frameStale ? 'Load frame here' : 'Load frame'}
+                </button>
+              </div>
+            )}
+
             <div className="zoom-tools" onPointerDown={(event) => event.stopPropagation()}>
               <button aria-label="Zoom in" onClick={() => zoomAt(viewport.width / 2, viewport.height / 2, 1.5)}>+</button>
-              <span>{Math.round(view.scale * 100)}%</span>
+              <span>z{view.zoom.toFixed(1)}</span>
               <button aria-label="Zoom out" onClick={() => zoomAt(viewport.width / 2, viewport.height / 2, 1 / 1.5)}>−</button>
-              <button aria-label="Reset view" onClick={() => setView({ scale: 1, x: 0, y: 0 })}>Fit</button>
+              <button aria-label="Reset view" onClick={resetView}>Fit</button>
             </div>
 
-            {cursorPoint && (
-              <div className="cursor-mark" style={{ left: `${cursorPoint.left}px`, top: `${cursorPoint.top}px` }} />
+            {cursor && (
+              <div className="cursor-mark" style={{ left: `${cursor.x}px`, top: `${cursor.y}px` }} />
             )}
             {crosshair && locationPoint && (
               <div className="location-mark" style={{ left: `${locationPoint.left}px`, top: `${locationPoint.top}px` }}>
@@ -761,7 +1009,7 @@ export default function App() {
               </div>
             )}
             {tilesLoading && (
-              <div className="refining-badge">Stitching GWC tiles…</div>
+              <div className="refining-badge">Loading GWC tiles…</div>
             )}
             {refining && (
               <div className="refining-badge">Preview · refining to full resolution…</div>
@@ -776,8 +1024,8 @@ export default function App() {
           <div className="map-footer">
             <span>
               {cursor
-                ? `${cursor.lat.toFixed(2)}°N  ${cursor.lon.toFixed(2)}°E`
-                : `${BBOX[3].toFixed(1)}°N — ${BBOX[1].toFixed(1)}°N`}
+                ? `${Math.abs(cursor.lat).toFixed(2)}°${cursor.lat >= 0 ? 'N' : 'S'}  ${Math.abs(cursor.lon).toFixed(2)}°${cursor.lon >= 0 ? 'E' : 'W'}`
+                : `${Math.abs(view.lat).toFixed(1)}°${view.lat >= 0 ? 'N' : 'S'}  ${Math.abs(normalizeLon(view.lon)).toFixed(1)}°${normalizeLon(view.lon) >= 0 ? 'E' : 'W'}`}
             </span>
             <span className="gesture-hint">scroll / pinch to zoom · drag or two fingers to pan · double tap to zoom</span>
             <span>© EUMETSAT {new Date().getUTCFullYear()} · EUMETView WMS</span>
@@ -797,18 +1045,22 @@ export default function App() {
                 ))}
               </select>
             </label>
-            <p className="hint">Higher resolutions take longer on first load. Frames are cached in this browser.</p>
+            <p className="hint">
+              {tiled
+                ? 'Tile mode renders from GeoWebCache tiles at the current zoom; the resolution tier only affects full-image mode.'
+                : 'Higher resolutions take longer on first load. Frames are cached in this browser.'}
+            </p>
             <label className="field">
               <span>Rendering</span>
               <select value={tiled ? 'tiles' : 'full'} onChange={(event) => setTiled(event.target.value === 'tiles')}>
                 <option value="full">Full image · one WMS frame</option>
-                <option value="tiles">Tiles · GWC WMTS mosaic</option>
+                <option value="tiles">Tiles · world tile map</option>
               </select>
             </label>
             <p className="hint">
               {tiled
-                ? 'Cloud layer is stitched from GeoWebCache tiles (not rate-limited); the browser HTTP cache stores them.'
-                : 'One WMS frame per layer. Switch to tiles to dodge the WMS rate limit.'}
+                ? 'A real tile map: pan and zoom the whole planet. Cloud, rain and borders are GeoWebCache tiles (not rate-limited).'
+                : 'One WMS frame per layer for the current view. Pan freely, then press “Load frame” to fetch the new window.'}
             </p>
             <label className="field">
               <span>Cloud imagery</span>

@@ -113,6 +113,9 @@ export const BASE_LAYERS = [
 ]
 
 export function getMapUrl(layers, time, extra = {}) {
+  // CRS:84 is lon/lat axis order, so the bbox is [west, south, east, north].
+  // Callers can pass a custom bbox (the current world view) instead of France.
+  const bbox = extra.bbox || BBOX
   const params = new URLSearchParams({
     service: 'WMS',
     version: '1.3.0',
@@ -120,7 +123,7 @@ export function getMapUrl(layers, time, extra = {}) {
     layers,
     styles: extra.styles || '',
     crs: 'CRS:84',
-    bbox: BBOX.join(','),
+    bbox: bbox.join(','),
     width: String(extra.width || WIDTH),
     height: String(extra.height || HEIGHT),
     format: extra.format || 'image/png',
@@ -148,25 +151,80 @@ export function tileDegrees(zoom) {
   return 180 / 2 ** zoom
 }
 
-// Pick the zoom whose tiles resolve at least `width` px across the bbox's
-// longitude span, so the stitched mosaic is never upscaled past the tier.
-export function tileZoomForWidth(width, bbox = BBOX) {
-  const pxPerZoomUnit = ((bbox[2] - bbox[0]) * TILE_SIZE) / 180
-  const zoom = Math.round(Math.log2(width / pxPerZoomUnit))
-  return Math.min(7, Math.max(4, zoom))
+// View zoom bounds. The grid serves tiles from z=0 (whole world in 2 tiles) up
+// past z=12; z=8 already resolves ~360 px/deg, far beyond the ~1-2 km FCI
+// sampling, so we stop there.
+export const MIN_ZOOM = 0
+export const MAX_ZOOM = 8
+
+// Isotropic equirectangular projection: equal pixels per degree of longitude and
+// latitude at every zoom, so square tiles and the satellite imagery are never
+// stretched. px/deg = 2^z * TILE_SIZE / 180.
+export function pxPerDeg(zoom) {
+  return (2 ** zoom * TILE_SIZE) / 180
 }
 
-// The inclusive row/col range of tiles intersecting a [west,south,east,north] bbox.
-export function tileGridForBBox(bbox, zoom) {
+// World size in px at a zoom: 360° of longitude × 180° of latitude.
+export function worldSize(zoom) {
+  const ppd = pxPerDeg(zoom)
+  return { width: 360 * ppd, height: 180 * ppd }
+}
+
+// Wrap a longitude into [-180, 180).
+export function normalizeLon(lon) {
+  return ((((lon + 180) % 360) + 360) % 360) - 180
+}
+
+// Geographic centre of the France bbox — the default view target.
+export const FRANCE_CENTER = {
+  lon: (BBOX[0] + BBOX[2]) / 2,
+  lat: (BBOX[1] + BBOX[3]) / 2,
+}
+
+// The zoom at which `bbox` just fits a viewport of the given pixel size.
+export function fitZoom(bbox, viewport) {
+  if (!viewport || !viewport.width || !viewport.height) return MIN_ZOOM
+  const ppd = Math.min(
+    viewport.width / (bbox[2] - bbox[0]),
+    viewport.height / (bbox[3] - bbox[1]),
+  )
+  const zoom = Math.log2((ppd * 180) / TILE_SIZE)
+  return Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, zoom))
+}
+
+// The lon/lat window currently visible, as [west, south, east, north]. Latitude is
+// clamped to the globe; longitude is left un-wrapped so callers can see across the
+// antimeridian (tiles wrap, the projection does not need to).
+export function viewBBox(view, viewport) {
+  const ppd = pxPerDeg(view.zoom)
+  const halfW = viewport.width / 2 / ppd
+  const halfH = viewport.height / 2 / ppd
+  const clampLat = (value) => Math.min(90, Math.max(-90, value))
+  return [
+    view.lon - halfW,
+    clampLat(view.lat - halfH),
+    view.lon + halfW,
+    clampLat(view.lat + halfH),
+  ]
+}
+
+// The inclusive row/col range of tiles intersecting a [west,south,east,north] bbox
+// at a zoom. Columns are NOT wrapped (they may run past the grid edges); rows are
+// clamped to the globe. `margin` grows the range by that many tiles on each side so
+// small pans do not need an immediate refetch.
+export function tileRangeForBBox(bbox, zoom, margin = 0) {
   const deg = tileDegrees(zoom)
-  const clamp = (value, lo, hi) => Math.min(hi, Math.max(lo, value))
+  const cols = 2 ** (zoom + 1)
+  const rows = 2 ** zoom
+  const clampRow = (value) => Math.min(rows - 1, Math.max(0, value))
   return {
-    zoom,
     deg,
-    col0: clamp(Math.floor((bbox[0] + 180) / deg), 0, 2 ** (zoom + 1) - 1),
-    col1: clamp(Math.floor((bbox[2] + 180) / deg), 0, 2 ** (zoom + 1) - 1),
-    row0: clamp(Math.floor((90 - bbox[3]) / deg), 0, 2 ** zoom - 1),
-    row1: clamp(Math.floor((90 - bbox[1]) / deg), 0, 2 ** zoom - 1),
+    cols,
+    rows,
+    col0: Math.floor((bbox[0] + 180) / deg) - margin,
+    col1: Math.floor((bbox[2] + 180) / deg) + margin,
+    row0: clampRow(Math.floor((90 - bbox[3]) / deg) - margin),
+    row1: clampRow(Math.floor((90 - bbox[1]) / deg) + margin),
   }
 }
 
@@ -282,20 +340,6 @@ export function fetchLayerTimes({ force = false } = {}) {
     if (capabilitiesPromise === promise) capabilitiesPromise = null
   })
   return promise
-}
-
-export function lonLatToPixel(lon, lat, size = { width: WIDTH, height: HEIGHT }) {
-  return {
-    x: ((lon - BBOX[0]) / (BBOX[2] - BBOX[0])) * size.width,
-    y: ((BBOX[3] - lat) / (BBOX[3] - BBOX[1])) * size.height,
-  }
-}
-
-export function pixelToLonLat(x, y, size = { width: WIDTH, height: HEIGHT }) {
-  return {
-    lon: BBOX[0] + (x / size.width) * (BBOX[2] - BBOX[0]),
-    lat: BBOX[3] - (y / size.height) * (BBOX[3] - BBOX[1]),
-  }
 }
 
 export function formatTime(date) {
