@@ -124,6 +124,13 @@ export default function App() {
       return DEFAULT_RESOLUTION
     }
   })
+  const [format, setFormat] = useState(() => {
+    try {
+      return localStorage.getItem('aerial:image-format') === 'jpeg' ? 'jpeg' : 'png'
+    } catch {
+      return 'png'
+    }
+  })
   const [cacheStats, setCacheStats] = useState(() => getCacheStats())
   const [viewport, setViewport] = useState({ width: 0, height: 0 })
   const [view, setView] = useState({ scale: 1, x: 0, y: 0 })
@@ -131,6 +138,9 @@ export default function App() {
   const resolution = RESOLUTIONS.find((item) => item.id === resolutionId) || RESOLUTIONS[1]
   const { width, height } = resolution
   const mapSize = { width, height }
+  // JPEG is ~3x smaller and faster to stream than PNG for the opaque satellite
+  // background; PNG stays the default (lossless, and required for the overlays).
+  const wmsFormat = format === 'jpeg' ? 'image/jpeg' : 'image/png'
 
   useEffect(() => {
     let alive = true
@@ -159,6 +169,14 @@ export default function App() {
       // ignore
     }
   }, [resolutionId])
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('aerial:image-format', format)
+    } catch {
+      // ignore
+    }
+  }, [format])
 
   useEffect(() => {
     const worker = new Worker(new URL('./lib/geotiff.worker.js', import.meta.url), { type: 'module' })
@@ -240,20 +258,29 @@ export default function App() {
   const frameTime = latest ? new Date(latest.getTime() - offset * STEP_MS) : null
   const displayTime = frameTime ? new Date(frameTime.getTime() + future * STEP_MS) : null
   const previousTime = frameTime ? new Date(frameTime.getTime() - STEP_MS) : null
+  // The cloud layer can lag the precipitation layer's latest frame. Requesting a
+  // time it doesn't serve returns a blank image — transparent in PNG (shows the
+  // dark backdrop) but opaque white in JPEG. Clamp the cloud request to the
+  // newest frame the cloud layer actually has.
+  const cloudLayerName = isRaw ? RAW_LAYER : cloud
+  const cloudLatest = layerTimes?.[cloudLayerName]?.latest ?? null
+  const cloudTime = frameTime && cloudLatest && frameTime.getTime() > cloudLatest.getTime()
+    ? cloudLatest
+    : frameTime
   // The satellite image is the background now; borders are a thin overlay on top.
   // Fetched at canvas size so the lines stay crisp at any render resolution.
   const linesUrl = getMapUrl('backgrounds:ne_boundary_lines_land', null, { width: canvasWidth, height: canvasHeight })
-  const cloudUrl = cloud !== 'none' && !isRaw && frameTime
-    ? getMapUrl(cloud, frameTime, RGB_NATIVE_SIZE[cloud] || mapSize)
+  const cloudUrl = cloud !== 'none' && !isRaw && cloudTime
+    ? getMapUrl(cloud, cloudTime, { ...(RGB_NATIVE_SIZE[cloud] || mapSize), format: wmsFormat, transparent: format !== 'jpeg' })
     : null
-  const rawUrl = isRaw && frameTime
-    ? getMapUrl(RAW_LAYER, frameTime, { ...RAW_SIZE, format: 'image/geotiff', transparent: false })
+  const rawUrl = isRaw && cloudTime
+    ? getMapUrl(RAW_LAYER, cloudTime, { ...RAW_SIZE, format: 'image/geotiff', transparent: false })
     : null
   // A small preview frame loads in a couple of seconds and is shown immediately;
   // the full-resolution frame (native grid / GeoTIFF) refines in the background
   // and swaps in when it arrives, so the map is never blank while waiting.
-  const cloudPreviewUrl = cloud !== 'none' && frameTime
-    ? getMapUrl(isRaw ? RAW_LAYER : cloud, frameTime, PREVIEW_SIZE)
+  const cloudPreviewUrl = cloud !== 'none' && cloudTime
+    ? getMapUrl(isRaw ? RAW_LAYER : cloud, cloudTime, { ...PREVIEW_SIZE, format: wmsFormat, transparent: format !== 'jpeg' })
     : null
   const precipUrl = precipOn && frameTime
     ? getMapUrl(PRECIP_LAYER, frameTime, { ...mapSize, styles: PRECIP_STYLE })
@@ -637,6 +664,14 @@ export default function App() {
               </select>
             </label>
             <p className="hint">{CLOUD_LAYERS.find((layer) => layer.id === cloud)?.note}</p>
+            <label className="field">
+              <span>Image format</span>
+              <select value={format} onChange={(event) => setFormat(event.target.value)}>
+                <option value="png">PNG · lossless</option>
+                <option value="jpeg">JPEG · faster, lossy</option>
+              </select>
+            </label>
+            <p className="hint">JPEG shrinks the satellite background download; overlays and borders stay PNG.</p>
             <label className="check">
               <input type="checkbox" checked={precipOn} onChange={(event) => setPrecipOn(event.target.checked)} />
               <span>Precipitation overlay</span>
