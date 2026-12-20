@@ -35,9 +35,10 @@ const MAX_FUTURE = 6 // 1 hour ahead
 const BORDERS_LAYER = 'backgrounds:ne_boundary_lines_land'
 
 // A frame with no usable data comes back either as a flat near-white field
-// (JPEG night / ingestion gap) or — for layers that are not sparse overlays —
-// essentially transparent (PNG night). Detect both so we can skip drawing and
-// fall back to infrared instead of showing a white field or an empty backdrop.
+// (JPEG night / ingestion gap), a flat near-black opaque field (PNG night for
+// optical layers), or — for layers that are not sparse overlays — essentially
+// transparent. Detect all three so we can skip drawing and fall back to
+// infrared instead of showing a white/black field or an empty backdrop.
 let blankProbe = null
 function isBlankImage(bitmap, isOverlay = false) {
   if (!bitmap || typeof OffscreenCanvas === 'undefined') return false
@@ -48,11 +49,15 @@ function isBlankImage(bitmap, isOverlay = false) {
   const { data } = ctx.getImageData(0, 0, 64, 64)
   const total = 64 * 64
   let opaque = 0
+  let lumSum = 0
+  let lumSqSum = 0
   const lums = []
   for (let i = 0; i < data.length; i += 4) {
     if (data[i + 3] > 200) {
       opaque++
       const lum = 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2]
+      lumSum += lum
+      lumSqSum += lum * lum
       if (lum > 245) lums.push(lum)
     }
   }
@@ -61,6 +66,14 @@ function isBlankImage(bitmap, isOverlay = false) {
     const mean = lums.reduce((sum, v) => sum + v, 0) / lums.length
     const variance = lums.reduce((sum, v) => sum + (v - mean) * (v - mean), 0) / lums.length
     if (Math.sqrt(variance) < 8) return true
+  }
+  // Flat near-black opaque => night for optical layers: GWC serves opaque black
+  // tiles (not transparent ones) for some layers at night, so the black sheet
+  // must not be drawn over the map.
+  if (opaque > 0.95 * total) {
+    const mean = lumSum / opaque
+    const variance = Math.max(0, lumSqSum / opaque - mean * mean)
+    if (mean < 12 && Math.sqrt(variance) < 8) return true
   }
   // Essentially transparent => no imagery (night for daylight-only layers).
   // Sparse overlays (fire, lightning) are legitimately mostly transparent.
@@ -225,25 +238,34 @@ function useTileLayer(layer, timeMs, view, viewport, enabled, isOverlay = false)
   // range (no margin: the visible area is what must be ready).
   let loading = false
   let allNoData = false
+  let outOfCoverage = false
   if (enabled && layer && viewport.width && viewport.height) {
     const range = tileRangeForBBox(viewBBox(view, viewport), tileZoom, 0)
     let present = 0
-    let noData = 0
+    let loaded = 0
+    let blank = 0
     for (let row = range.row0; row <= range.row1; row++) {
       for (let col = range.col0; col <= range.col1; col++) {
         const tile = tilesRef.current.get(`${row}:${col}`)
-        if (tile) {
-          present++
-          if (tile.noData) noData++
-        } else {
+        if (!tile) {
           loading = true
+          continue
+        }
+        present++
+        if (tile.bitmap) {
+          loaded++
+          if (tile.noData) blank++
         }
       }
     }
-    allNoData = present > 0 && noData === present
+    // Only tiles that actually loaded can prove "no data": a tile that failed
+    // (404 outside the satellite disk) means there is no coverage at all, and
+    // falling back to infrared would not help either.
+    allNoData = loaded > 0 && blank === loaded
+    outOfCoverage = present > 0 && loaded === 0
   }
 
-  return { tiles: tilesRef.current, version, loading, allNoData }
+  return { tiles: tilesRef.current, version, loading, allNoData, outOfCoverage }
 }
 
 // Isotropic equirectangular projection helpers. Equal pixels per degree of
@@ -270,23 +292,46 @@ function drawImageAtBBox(ctx, image, bbox, view, viewport, dx, dy, alpha) {
   ctx.restore()
 }
 
-function drawTiles(ctx, tiles, view, viewport, dx, dy, alpha) {
+// Tiles are composited onto an offscreen canvas at integer tile positions and
+// then drawn once with the fractional view transform. Drawing each tile
+// straight to the main canvas leaves hairline seams where fractional
+// destination edges meet (and a source margin does not help: the spec clips
+// out-of-bounds source rects proportionally instead of extending them).
+const compositeCache = new Map()
+
+function drawTiles(ctx, tiles, view, viewport, dx, dy, alpha, key) {
+  if (!tiles.size) return
   const ppd = pxPerDeg(view.zoom)
   const tileZoom = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, Math.round(view.zoom)))
   const deg = tileDegrees(tileZoom)
   const size = TILE_SIZE * 2 ** (view.zoom - tileZoom)
-  ctx.save()
-  ctx.globalAlpha = alpha
+  const range = tileRangeForBBox(viewBBox(view, viewport), tileZoom, 0)
+  const cols = range.col1 - range.col0 + 1
+  const rows = range.row1 - range.row0 + 1
+  if (cols <= 0 || rows <= 0) return
+  let composite = compositeCache.get(key)
+  if (!composite) {
+    const canvas = document.createElement('canvas')
+    composite = { canvas, ctx: canvas.getContext('2d') }
+    compositeCache.set(key, composite)
+  }
+  const { canvas, ctx: cctx } = composite
+  if (canvas.width !== cols * TILE_SIZE || canvas.height !== rows * TILE_SIZE) {
+    canvas.width = cols * TILE_SIZE
+    canvas.height = rows * TILE_SIZE
+  }
+  cctx.clearRect(0, 0, canvas.width, canvas.height)
   for (const [tileKey, { bitmap }] of tiles) {
     if (!bitmap) continue
     const [row, col] = tileKey.split(':').map(Number)
-    const x = viewport.width / 2 + (-180 + col * deg - view.lon) * ppd + dx
-    const y = viewport.height / 2 + (view.lat - (90 - row * deg)) * ppd + dy
-    if (x + size < 0 || x > viewport.width || y + size < 0 || y > viewport.height) continue
-    // Sample a half-pixel margin beyond each edge (clamped to the tile border) so
-    // fractional tile positions do not leave hairline seams between neighbours.
-    ctx.drawImage(bitmap, -0.5, -0.5, bitmap.width + 1, bitmap.height + 1, x, y, size, size)
+    if (row < range.row0 || row > range.row1 || col < range.col0 || col > range.col1) continue
+    cctx.drawImage(bitmap, (col - range.col0) * TILE_SIZE, (row - range.row0) * TILE_SIZE)
   }
+  const x0 = viewport.width / 2 + (-180 + range.col0 * deg - view.lon) * ppd + dx
+  const y0 = viewport.height / 2 + (view.lat - (90 - range.row0 * deg)) * ppd + dy
+  ctx.save()
+  ctx.globalAlpha = alpha
+  ctx.drawImage(canvas, 0, 0, canvas.width, canvas.height, x0, y0, cols * size, rows * size)
   ctx.restore()
 }
 
@@ -704,20 +749,20 @@ export default function App() {
     if (isRaw) {
       if (raw.image) drawImageAtBBox(ctx, raw.image, BBOX, view, viewport, shiftX, shiftY, cloudOpacity * fade)
     } else if (tiled && cloud !== 'none') {
-      drawTiles(ctx, cloudTiles.tiles, view, viewport, shiftX, shiftY, cloudOpacity * fade)
+      drawTiles(ctx, cloudTiles.tiles, view, viewport, shiftX, shiftY, cloudOpacity * fade, 'cloud')
     } else if (cloud !== 'none' && !cloudBlank && cloudImage) {
       const bbox = isRaw ? BBOX : frameBBox
       if (bbox) drawImageAtBBox(ctx, cloudImage, bbox, view, viewport, shiftX, shiftY, cloudOpacity * fade)
     }
     if (precipOn) {
       if (tiled) {
-        drawTiles(ctx, precipTiles.tiles, view, viewport, shiftX, shiftY, precipOpacity * fade)
+        drawTiles(ctx, precipTiles.tiles, view, viewport, shiftX, shiftY, precipOpacity * fade, 'precip')
       } else if (precip.image && frameBBox) {
         drawImageAtBBox(ctx, precip.image, frameBBox, view, viewport, shiftX, shiftY, precipOpacity * fade)
       }
     }
     if (tiled) {
-      drawTiles(ctx, linesTiles.tiles, view, viewport, 0, 0, 1)
+      drawTiles(ctx, linesTiles.tiles, view, viewport, 0, 0, 1, 'lines')
     } else if (lines.image && frameBBox) {
       drawImageAtBBox(ctx, lines.image, frameBBox, view, viewport, 0, 0, 1)
     }
@@ -1016,6 +1061,9 @@ export default function App() {
             )}
             {irFallback && (
               <div className="refining-badge">No daylight imagery — infrared fallback</div>
+            )}
+            {tiled && cloudTiles.outOfCoverage && !cloudTiles.loading && (
+              <div className="refining-badge">Outside satellite coverage</div>
             )}
             {cloudBlank && (
               <div className="refining-badge">No imagery for this frame — night or gap</div>
