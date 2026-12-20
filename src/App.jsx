@@ -23,6 +23,32 @@ const MAX_BACK = 72 // 12 hours at 10-minute steps; clamped to the layers' actua
 const MAX_FUTURE = 6 // 1 hour ahead
 const MAX_ZOOM = 8
 
+// A no-data frame (night for daylight-only layers, or an ingestion gap) comes
+// back blank: transparent in PNG, flat white in JPEG. Detect the flat-white
+// case so we can skip drawing it and let the dark backdrop show, instead of a
+// white field standing in for night.
+let blankProbe = null
+function isBlankImage(bitmap) {
+  if (!bitmap || typeof OffscreenCanvas === 'undefined') return false
+  if (!blankProbe) blankProbe = new OffscreenCanvas(64, 64)
+  const ctx = blankProbe.getContext('2d', { willReadFrequently: true })
+  ctx.clearRect(0, 0, 64, 64)
+  ctx.drawImage(bitmap, 0, 0, 64, 64)
+  const { data } = ctx.getImageData(0, 0, 64, 64)
+  const lums = []
+  for (let i = 0; i < data.length; i += 4) {
+    if (data[i + 3] > 200) {
+      const lum = 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2]
+      if (lum > 245) lums.push(lum)
+    }
+  }
+  // Mostly-opaque near-white AND internally flat => a blank frame, not cloud.
+  if (lums.length < 0.6 * 64 * 64) return false
+  const mean = lums.reduce((sum, v) => sum + v, 0) / lums.length
+  const variance = lums.reduce((sum, v) => sum + (v - mean) * (v - mean), 0) / lums.length
+  return Math.sqrt(variance) < 8
+}
+
 function useImage(url) {
   const [state, setState] = useState({ image: null, error: null })
   const imageRef = useRef(null)
@@ -298,6 +324,7 @@ export default function App() {
   const fullCloudImage = isRaw ? raw.image : clouds.image
   const cloudImage = fullCloudImage || cloudPreview.image
   const refining = cloud !== 'none' && !fullCloudImage && Boolean(cloudPreview.image)
+  const cloudBlank = cloudImage && cloud !== 'none' ? isBlankImage(cloudImage) : false
 
   useEffect(() => {
     setCacheStats(getCacheStats())
@@ -352,7 +379,7 @@ export default function App() {
     const dy = steps ? motion.dy * steps * scaleY : 0
     const fade = steps ? Math.pow(0.92, steps) : 1
 
-    if (cloudImage && cloud !== 'none') {
+    if (cloudImage && cloud !== 'none' && !cloudBlank) {
       ctx.save()
       ctx.globalAlpha = cloudOpacity * fade
       ctx.drawImage(cloudImage, dx, dy, canvasWidth, canvasHeight)
@@ -367,7 +394,7 @@ export default function App() {
     if (lines.image) {
       ctx.drawImage(lines.image, 0, 0, canvasWidth, canvasHeight)
     }
-  }, [lines.image, cloudImage, precip.image, cloud, cloudOpacity, precipOpacity, future, motion, canvasWidth, canvasHeight])
+  }, [lines.image, cloudImage, cloudBlank, precip.image, cloud, cloudOpacity, precipOpacity, future, motion, canvasWidth, canvasHeight])
 
   useEffect(() => {
     if (!playing) return undefined
@@ -628,6 +655,9 @@ export default function App() {
             )}
             {refining && (
               <div className="refining-badge">Preview · refining to full resolution…</div>
+            )}
+            {cloudBlank && (
+              <div className="refining-badge">No imagery for this frame — night or gap</div>
             )}
           </div>
           <div className="map-footer">
