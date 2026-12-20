@@ -236,12 +236,32 @@ select {
 .slider b { color: #e8eef4; font-variant-numeric: tabular-nums; }
 input[type="range"] { width: 100%; accent-color: #5fd4c4; }
 
-.legend {
-  display: block;
-  width: 100%;
-  margin-top: 0.8rem;
-  border-radius: 4px;
-  image-rendering: auto;
+.legend { margin-top: 0.9rem; }
+.legend-caption {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  font-size: 0.72rem;
+  color: #a9b8c4;
+  margin-bottom: 0.35rem;
+}
+.legend-unit { color: #7e909e; }
+.legend-bar {
+  height: 14px;
+  border-radius: 3px;
+}
+.legend-ticks {
+  position: relative;
+  height: 0.95rem;
+  margin-top: 0.3rem;
+  font-size: 0.66rem;
+  color: #7e909e;
+  font-variant-numeric: tabular-nums;
+}
+.legend-ticks span {
+  position: absolute;
+  transform: translateX(-50%);
+  white-space: nowrap;
 }
 
 .time-row { display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 0.5rem; }

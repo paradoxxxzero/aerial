@@ -77,6 +77,35 @@ export const RGB_NATIVE_SIZE = {
 
 export const PRECIP_LAYER = 'mtg_fd:h40b'
 export const PRECIP_STYLE = 'mtg_fd:mtg_h40b_default'
+// Precipitation intensity scale, extracted from the WMS legend graphic: the
+// discrete colour blocks (start%, end%, colour) and the tick values at the
+// block boundaries. Rendered as HTML so the labels stay light and legible on
+// the dark UI — the server-rendered legend image uses black text.
+export const PRECIP_LEGEND = {
+  unit: 'mm / hr',
+  stops: [
+    [0, 3.8, 'rgb(204,255,204)'],
+    [3.8, 7.7, 'rgb(153,229,153)'],
+    [7.7, 13.6, 'rgb(102,204,102)'],
+    [13.6, 19.5, 'rgb(51,178,51)'],
+    [19.5, 28.9, 'rgb(51,153,204)'],
+    [28.9, 38.7, 'rgb(51,102,255)'],
+    [38.7, 48.1, 'rgb(0,0,255)'],
+    [48.1, 57.9, 'rgb(102,0,204)'],
+    [57.9, 77.1, 'rgb(153,51,204)'],
+    [77.1, 96.3, 'rgb(204,0,153)'],
+    [96.3, 100, 'rgb(127,0,127)'],
+  ],
+  ticks: [
+    [0, '0'],
+    [7.7, '4'],
+    [19.5, '10'],
+    [38.7, '20'],
+    [57.9, '30'],
+    [77.1, '40'],
+    [96.3, '50+'],
+  ],
+}
 export const MOTION_LAYER = 'mtg_fd:ir105_hrfi' // IR brightness temperature: clouds stand out from terrain
 export const BASE_LAYERS = [
   'backgrounds:ne_background',
@@ -101,19 +130,7 @@ export function getMapUrl(layers, time, extra = {}) {
   return `${WMS}?${params.toString()}`
 }
 
-export function getLegendUrl(layer, style) {
-  const params = new URLSearchParams({
-    service: 'WMS',
-    version: '1.3.0',
-    request: 'GetLegendGraphic',
-    format: 'image/png',
-    layer,
-    style,
-    width: '640',
-    height: '80',
-  })
-  return `${WMS}?${params.toString()}`
-}
+
 
 // Each layer's `default` time is the most recently ingested frame and its
 // Dimension extent ("start/end/period") says how far back frames exist. We

@@ -6,6 +6,7 @@ import {
   DEFAULT_RESOLUTION,
   MOTION_LAYER,
   PRECIP_LAYER,
+  PRECIP_LEGEND,
   PRECIP_STYLE,
   PREVIEW_SIZE,
   RAW_LAYER,
@@ -15,7 +16,6 @@ import {
   STEP_MS,
   fetchLayerTimes,
   formatTime,
-  getLegendUrl,
   getMapUrl,
 } from './lib/wms.js'
 import { clearImageCache, getCacheStats, loadBytes, loadImage } from './lib/imageCache.js'
@@ -320,13 +320,11 @@ export default function App() {
     : null
   const motionCurrentUrl = future > 0 && frameTime ? getMapUrl(MOTION_LAYER, frameTime, mapSize) : null
   const previousCloudUrl = future > 0 && previousTime ? getMapUrl(MOTION_LAYER, previousTime, mapSize) : null
-  const legendUrl = getLegendUrl(PRECIP_LAYER, PRECIP_STYLE)
 
   const lines = useImage(linesUrl)
   const clouds = useImage(cloudUrl)
   const raw = useRawImage(rawUrl, workerRef, rawRequestIdRef)
   const precip = useImage(precipUrl)
-  const legend = useImage(precipOn ? legendUrl : null)
   const cloudPreview = useImage(cloudPreviewUrl)
   const fullCloudImage = isRaw ? raw.image : clouds.image
   const selectedImage = fullCloudImage || cloudPreview.image
@@ -745,7 +743,27 @@ export default function App() {
               <input type="range" min="0" max="1" step="0.05" value={precipOpacity}
                 onChange={(event) => setPrecipOpacity(Number(event.target.value))} />
             </label>
-            {legend.image && <img className="legend" src={legendUrl} alt="Precipitation intensity legend" />}
+            {precipOn && (
+              <div className="legend" role="img" aria-label="Precipitation intensity legend, millimetres per hour">
+                <div className="legend-caption">
+                  <span>Rainfall intensity</span>
+                  <span className="legend-unit">{PRECIP_LEGEND.unit}</span>
+                </div>
+                <div
+                  className="legend-bar"
+                  style={{
+                    background: `linear-gradient(to right, ${PRECIP_LEGEND.stops
+                      .map(([from, to, color]) => `${color} ${from}% ${to}%`)
+                      .join(', ')})`,
+                  }}
+                />
+                <div className="legend-ticks">
+                  {PRECIP_LEGEND.ticks.map(([pos, label]) => (
+                    <span key={label} style={{ left: `${pos}%` }}>{label}</span>
+                  ))}
+                </div>
+              </div>
+            )}
           </div>
 
           <div className="control-block">
