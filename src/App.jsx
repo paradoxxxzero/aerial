@@ -157,6 +157,9 @@ function useTileLayer(layer, timeMs, view, viewport, enabled, isOverlay = false)
   // the new zoom/time tiles load so the map never goes blank mid-interaction.
   const staleRef = useRef(null)
   const prevTileZoomRef = useRef(0)
+  // True once the current tile set has fully loaded: only a complete set is
+  // worth keeping as the stale image across further zoom changes.
+  const completeRef = useRef(false)
   const [version, setVersion] = useState(0)
   const rafRef = useRef(0)
   const mountedRef = useRef(true)
@@ -201,13 +204,21 @@ function useTileLayer(layer, timeMs, view, viewport, enabled, isOverlay = false)
         staleRef.current = null
       }
       if (fetchKeyRef.current.split('|')[0] === layer) {
-        // Hand the current map over to the stale set so it stays on screen
-        // (scaled) until the new zoom/time tiles are ready.
-        staleRef.current = { zoom: prevTileZoomRef.current, tiles: tilesRef.current }
+        if (completeRef.current && tilesRef.current.size) {
+          // Hand the complete set over to the stale set so it stays on screen
+          // (scaled) until the new zoom/time tiles are ready.
+          staleRef.current = { zoom: prevTileZoomRef.current, tiles: tilesRef.current }
+        } else {
+          // The current set never finished loading: keep the older complete
+          // stale set on screen instead of replacing it with a partial one.
+          for (const { bitmap } of tilesRef.current.values()) bitmap?.close?.()
+          tilesRef.current.clear()
+        }
       } else {
         for (const { bitmap } of tilesRef.current.values()) bitmap?.close?.()
         tilesRef.current.clear()
       }
+      completeRef.current = false
       tilesRef.current = new Map()
       fetchKeyRef.current = key
       scheduleFlush()
@@ -309,7 +320,9 @@ function useTileLayer(layer, timeMs, view, viewport, enabled, isOverlay = false)
   // Safe to close here because the redraw effect reads the refs live (it runs
   // after this effect in the same commit).
   useEffect(() => {
-    if (loading || !staleRef.current) return
+    if (loading) return
+    completeRef.current = true
+    if (!staleRef.current) return
     for (const { bitmap } of staleRef.current.tiles.values()) bitmap?.close?.()
     staleRef.current = null
     setVersion((value) => value + 1)
@@ -1021,6 +1034,10 @@ export default function App() {
   })()
 
   const tilesLoading = tiled && (cloudTiles.loading || (precipOn && precipTiles.loading) || linesTiles.loading)
+  // In tile mode the previous zoom's imagery stays on screen while new tiles
+  // load, so the loading overlay would only hide it: show it when nothing has
+  // been painted yet (first load, layer switch).
+  const tilesPainted = Boolean(cloudTiles.stale.current) || cloudTiles.tiles.current.size > 0
   const ready = tiled
     ? !tilesLoading
     : (cloud === 'none' || Boolean(cloudImage)) && (!precipOn || Boolean(precip.image))
@@ -1065,7 +1082,7 @@ export default function App() {
             }}
           >
             <canvas ref={canvasRef} className="map-canvas" />
-            {!ready && !imageError && !bootError && (
+            {!ready && !imageError && !bootError && (!tiled || !tilesPainted) && (
               <div className="loading">
                 {isRaw && raw.pending
                   ? 'Fetching and rendering native-resolution frame — first load can take ~40 s…'
