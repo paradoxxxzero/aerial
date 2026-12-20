@@ -32,6 +32,16 @@ export const CLOUD_LAYERS = [
   { id: 'none', label: 'No clouds', note: '' },
 ]
 
+// Native pixel grid over the France bbox for the RGB composites that carry more
+// detail than the selector tiers capture. Cloud Phase is documented 0.5 km;
+// True Colour and Cloud Type measurably gain detail past 1600 px too. Fog is
+// IR-based and saturates at the selector size, so it is deliberately absent.
+export const RGB_NATIVE_SIZE = {
+  'mtg_fd:rgb_cloudphase': { width: 2320, height: 2210 },
+  'mtg_fd:rgb_truecolour': { width: 2320, height: 2210 },
+  'mtg_fd:rgb_cloudtype': { width: 2320, height: 2210 },
+}
+
 export const PRECIP_LAYER = 'mtg_fd:h40b'
 export const PRECIP_STYLE = 'mtg_fd:mtg_h40b_default'
 export const MOTION_LAYER = 'mtg_fd:ir105_hrfi' // IR brightness temperature: clouds stand out from terrain

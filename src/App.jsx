@@ -9,6 +9,7 @@ import {
   RAW_LAYER,
   RAW_SIZE,
   RESOLUTIONS,
+  RGB_NATIVE_SIZE,
   STEP_MS,
   fetchLayerTimes,
   formatTime,
@@ -228,17 +229,22 @@ export default function App() {
     setOffset((value) => Math.min(value, maxBack))
   }, [maxBack])
 
-  // The raw layer is fetched on its native 0.5 km grid; render the canvas at
-  // least that large so the selector resolution never downscales it away.
-  const canvasWidth = isRaw ? Math.max(width, RAW_SIZE.width) : width
-  const canvasHeight = isRaw ? Math.max(height, RAW_SIZE.height) : height
+  // The raw layer and the detail-rich RGB composites are fetched on their native
+  // grids; render the canvas at least that large so the selector resolution never
+  // downscales the detail away.
+  const nativeSize = isRaw ? RAW_SIZE : RGB_NATIVE_SIZE[cloud] || null
+  const canvasWidth = nativeSize ? Math.max(width, nativeSize.width) : width
+  const canvasHeight = nativeSize ? Math.max(height, nativeSize.height) : height
 
   const frameTime = latest ? new Date(latest.getTime() - offset * STEP_MS) : null
   const displayTime = frameTime ? new Date(frameTime.getTime() + future * STEP_MS) : null
   const previousTime = frameTime ? new Date(frameTime.getTime() - STEP_MS) : null
   // The satellite image is the background now; borders are a thin overlay on top.
-  const linesUrl = getMapUrl('backgrounds:ne_boundary_lines_land', null, mapSize)
-  const cloudUrl = cloud !== 'none' && !isRaw && frameTime ? getMapUrl(cloud, frameTime, mapSize) : null
+  // Fetched at canvas size so the lines stay crisp at any render resolution.
+  const linesUrl = getMapUrl('backgrounds:ne_boundary_lines_land', null, { width: canvasWidth, height: canvasHeight })
+  const cloudUrl = cloud !== 'none' && !isRaw && frameTime
+    ? getMapUrl(cloud, frameTime, RGB_NATIVE_SIZE[cloud] || mapSize)
+    : null
   const rawUrl = isRaw && frameTime
     ? getMapUrl(RAW_LAYER, frameTime, { ...RAW_SIZE, format: 'image/geotiff', transparent: false })
     : null
