@@ -132,6 +132,61 @@ export function getMapUrl(layers, time, extra = {}) {
 
 
 
+// GeoWebCache (GWC) WMTS endpoint. It serves pre-rendered 256×256 tiles on a
+// global-geographic grid and — unlike the WMS GetMap endpoint — is not subject
+// to the per-minute rate limit. Tiles are fetched with plain fetch() so the
+// browser HTTP cache does the caching (the server sends
+// `cache-control: max-age=604800`); they deliberately bypass the app's
+// Cache-API image cache used for full frames.
+export const GWC_WMTS = 'https://view.eumetsat.int/geoserver/gwc/service/wmts'
+export const TILE_SIZE = 256
+
+// Global-geographic grid: at zoom z the world is 2^(z+1) columns × 2^z rows of
+// TILE_SIZE px, each tile spanning 180/2^z degrees in both lon and lat.
+// Column = floor((lon+180)/deg), row = floor((90-lat)/deg).
+export function tileDegrees(zoom) {
+  return 180 / 2 ** zoom
+}
+
+// Pick the zoom whose tiles resolve at least `width` px across the bbox's
+// longitude span, so the stitched mosaic is never upscaled past the tier.
+export function tileZoomForWidth(width, bbox = BBOX) {
+  const pxPerZoomUnit = ((bbox[2] - bbox[0]) * TILE_SIZE) / 180
+  const zoom = Math.round(Math.log2(width / pxPerZoomUnit))
+  return Math.min(7, Math.max(4, zoom))
+}
+
+// The inclusive row/col range of tiles intersecting a [west,south,east,north] bbox.
+export function tileGridForBBox(bbox, zoom) {
+  const deg = tileDegrees(zoom)
+  const clamp = (value, lo, hi) => Math.min(hi, Math.max(lo, value))
+  return {
+    zoom,
+    deg,
+    col0: clamp(Math.floor((bbox[0] + 180) / deg), 0, 2 ** (zoom + 1) - 1),
+    col1: clamp(Math.floor((bbox[2] + 180) / deg), 0, 2 ** (zoom + 1) - 1),
+    row0: clamp(Math.floor((90 - bbox[3]) / deg), 0, 2 ** zoom - 1),
+    row1: clamp(Math.floor((90 - bbox[1]) / deg), 0, 2 ** zoom - 1),
+  }
+}
+
+export function getTileUrl(layer, time, zoom, row, col) {
+  const params = new URLSearchParams({
+    service: 'WMTS',
+    version: '1.0.0',
+    request: 'GetTile',
+    layer,
+    style: '',
+    tilematrixset: 'EPSG:4326',
+    tilematrix: `EPSG:4326:${zoom}`,
+    tilerow: String(row),
+    tilecol: String(col),
+    format: 'image/png',
+  })
+  if (time) params.set('time', time instanceof Date ? time.toISOString() : String(time))
+  return `${GWC_WMTS}?${params.toString()}`
+}
+
 // Each layer's `default` time is the most recently ingested frame and its
 // Dimension extent ("start/end/period") says how far back frames exist. We
 // need both to build a timeline that never offers a frame the server cannot

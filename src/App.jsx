@@ -17,6 +17,10 @@ import {
   fetchLayerTimes,
   formatTime,
   getMapUrl,
+  getTileUrl,
+  lonLatToPixel,
+  tileGridForBBox,
+  tileZoomForWidth,
 } from './lib/wms.js'
 import { clearImageCache, getCacheStats, loadBytes, loadImage } from './lib/imageCache.js'
 
@@ -114,6 +118,62 @@ function useRawImage(url, workerRef, requestIdRef) {
   return state
 }
 
+// Fetches the GWC WMTS tiles intersecting the France bbox and stitches them into
+// a single canvas the size of the render target. Tiles go through plain fetch()
+// (browser HTTP cache) rather than the Cache-API image cache, per the tiled mode
+// contract. A tile that fails to load leaves a gap instead of failing the whole
+// mosaic, so one bad frame never blanks the map.
+function useTileMosaic(layer, timeMs, width, height, enabled) {
+  const [state, setState] = useState({ canvas: null, loading: false, error: null })
+  useEffect(() => {
+    let alive = true
+    if (!enabled || !layer || !timeMs) {
+      setState({ canvas: null, loading: false, error: null })
+      return () => { alive = false }
+    }
+    const zoom = tileZoomForWidth(width)
+    const grid = tileGridForBBox(BBOX, zoom)
+    const canvas = new OffscreenCanvas(width, height)
+    const ctx = canvas.getContext('2d')
+    const jobs = []
+    for (let row = grid.row0; row <= grid.row1; row++) {
+      for (let col = grid.col0; col <= grid.col1; col++) {
+        const url = getTileUrl(layer, new Date(timeMs), zoom, row, col)
+        jobs.push(
+          fetch(url)
+            .then((response) => {
+              if (!response.ok) throw new Error(`Tile ${response.status}`)
+              return response.blob()
+            })
+            .then((blob) => createImageBitmap(blob))
+            .then((bitmap) => {
+              if (!alive) {
+                bitmap.close?.()
+                return
+              }
+              // Map the tile's lon/lat corners onto the canvas and stretch the
+              // 256px tile into that rectangle; tiles outside the bbox are
+              // clipped by the canvas bounds.
+              const lon0 = -180 + col * grid.deg
+              const latNorth = 90 - row * grid.deg
+              const a = lonLatToPixel(lon0, latNorth, { width, height })
+              const b = lonLatToPixel(lon0 + grid.deg, latNorth - grid.deg, { width, height })
+              ctx.drawImage(bitmap, a.x, a.y, b.x - a.x, b.y - a.y)
+              bitmap.close?.()
+            })
+            .catch(() => {}),
+        )
+      }
+    }
+    setState({ canvas: null, loading: true, error: null })
+    Promise.all(jobs).then(() => {
+      if (alive) setState({ canvas, loading: false, error: null })
+    })
+    return () => { alive = false }
+  }, [layer, timeMs, width, height, enabled])
+  return state
+}
+
 export default function App() {
   const canvasRef = useRef(null)
   const frameRef = useRef(null)
@@ -156,6 +216,15 @@ export default function App() {
       return localStorage.getItem('aerial:image-format') === 'jpeg' ? 'jpeg' : 'png'
     } catch {
       return 'png'
+    }
+  })
+  // Tiled mode renders the cloud layer from GWC WMTS tiles instead of one big
+  // WMS frame, sidestepping the WMS rate limit. Persisted like the other prefs.
+  const [tiled, setTiled] = useState(() => {
+    try {
+      return localStorage.getItem('aerial:tiled') === '1'
+    } catch {
+      return false
     }
   })
   const [cacheStats, setCacheStats] = useState(() => getCacheStats())
@@ -210,6 +279,14 @@ export default function App() {
       // ignore
     }
   }, [format])
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('aerial:tiled', tiled ? '1' : '0')
+    } catch {
+      // ignore
+    }
+  }, [tiled])
 
   useEffect(() => {
     const worker = new Worker(new URL('./lib/geotiff.worker.js', import.meta.url), { type: 'module' })
@@ -303,7 +380,7 @@ export default function App() {
   // The satellite image is the background now; borders are a thin overlay on top.
   // Fetched at canvas size so the lines stay crisp at any render resolution.
   const linesUrl = getMapUrl('backgrounds:ne_boundary_lines_land', null, { width: canvasWidth, height: canvasHeight })
-  const cloudUrl = cloud !== 'none' && !isRaw && cloudTime
+  const cloudUrl = cloud !== 'none' && !isRaw && !tiled && cloudTime
     ? getMapUrl(cloud, cloudTime, { ...(RGB_NATIVE_SIZE[cloud] || mapSize), format: bgFormat, transparent: bgTransparent })
     : null
   const rawUrl = isRaw && cloudTime
@@ -312,7 +389,7 @@ export default function App() {
   // A small preview frame loads in a couple of seconds and is shown immediately;
   // the full-resolution frame (native grid / GeoTIFF) refines in the background
   // and swaps in when it arrives, so the map is never blank while waiting.
-  const cloudPreviewUrl = cloud !== 'none' && cloudTime
+  const cloudPreviewUrl = cloud !== 'none' && cloudTime && !(tiled && !isRaw)
     ? getMapUrl(isRaw ? RAW_LAYER : cloud, cloudTime, { ...PREVIEW_SIZE, format: wmsFormat, transparent: format !== 'jpeg' })
     : null
   const precipUrl = precipOn && frameTime
@@ -321,12 +398,23 @@ export default function App() {
   const motionCurrentUrl = future > 0 && frameTime ? getMapUrl(MOTION_LAYER, frameTime, mapSize) : null
   const previousCloudUrl = future > 0 && previousTime ? getMapUrl(MOTION_LAYER, previousTime, mapSize) : null
 
+  // Tiled mode swaps the single WMS cloud frame for a GWC tile mosaic. The raw
+  // layer is processed locally from a GeoTIFF, so it never uses tiles.
+  const tilesEnabled = tiled && !isRaw && cloud !== 'none'
+  const tileMosaic = useTileMosaic(
+    tilesEnabled ? cloud : null,
+    cloudTime ? cloudTime.getTime() : null,
+    canvasWidth,
+    canvasHeight,
+    tilesEnabled,
+  )
   const lines = useImage(linesUrl)
   const clouds = useImage(cloudUrl)
   const raw = useRawImage(rawUrl, workerRef, rawRequestIdRef)
   const precip = useImage(precipUrl)
   const cloudPreview = useImage(cloudPreviewUrl)
-  const fullCloudImage = isRaw ? raw.image : clouds.image
+  const fullCloudImage = isRaw ? raw.image : (tiled ? tileMosaic.canvas : clouds.image)
+  const tilesLoading = tilesEnabled && tileMosaic.loading
   const selectedImage = fullCloudImage || cloudPreview.image
   const selectedBlank = selectedImage && cloud !== 'none' ? isBlankImage(selectedImage) : false
   // Daylight-only layers come back blank at night (or during ingestion gaps).
@@ -672,6 +760,9 @@ export default function App() {
                 {motion.dy >= 0 ? 'S' : 'N'}{Math.abs(motion.dy)} px per frame
               </div>
             )}
+            {tilesLoading && (
+              <div className="refining-badge">Stitching GWC tiles…</div>
+            )}
             {refining && (
               <div className="refining-badge">Preview · refining to full resolution…</div>
             )}
@@ -707,6 +798,18 @@ export default function App() {
               </select>
             </label>
             <p className="hint">Higher resolutions take longer on first load. Frames are cached in this browser.</p>
+            <label className="field">
+              <span>Rendering</span>
+              <select value={tiled ? 'tiles' : 'full'} onChange={(event) => setTiled(event.target.value === 'tiles')}>
+                <option value="full">Full image · one WMS frame</option>
+                <option value="tiles">Tiles · GWC WMTS mosaic</option>
+              </select>
+            </label>
+            <p className="hint">
+              {tiled
+                ? 'Cloud layer is stitched from GeoWebCache tiles (not rate-limited); the browser HTTP cache stores them.'
+                : 'One WMS frame per layer. Switch to tiles to dodge the WMS rate limit.'}
+            </p>
             <label className="field">
               <span>Cloud imagery</span>
               <select value={cloud} onChange={(event) => setCloud(event.target.value)}>
