@@ -204,13 +204,14 @@ function useTileLayer(layer, timeMs, view, viewport, enabled, isOverlay = false)
         staleRef.current = null
       }
       if (fetchKeyRef.current.split('|')[0] === layer) {
-        if (completeRef.current && tilesRef.current.size) {
-          // Hand the complete set over to the stale set so it stays on screen
-          // (scaled) until the new zoom/time tiles are ready.
+        if (!staleRef.current || completeRef.current) {
+          // Hand the current set over to the stale set so it stays on screen
+          // (scaled) until the new zoom/time tiles are ready. A complete set
+          // always replaces the stale one; a partial set is kept only when
+          // there is nothing better, so the map never blanks on a zoom.
           staleRef.current = { zoom: prevTileZoomRef.current, tiles: tilesRef.current }
         } else {
-          // The current set never finished loading: keep the older complete
-          // stale set on screen instead of replacing it with a partial one.
+          // An older stale set is still on screen: drop the partial new one.
           for (const { bitmap } of tilesRef.current.values()) bitmap?.close?.()
           tilesRef.current.clear()
         }
@@ -364,7 +365,7 @@ function drawImageAtBBox(ctx, image, bbox, view, viewport, dx, dy, alpha) {
 // out-of-bounds source rects proportionally instead of extending them).
 const compositeCache = new Map()
 
-function compositeTiles(ctx, tiles, tileZoom, view, viewport, dx, dy, alpha, cacheKey) {
+function compositeTiles(ctx, tiles, tileZoom, view, viewport, dx, dy, alpha, cacheKey, skipBlank) {
   if (!tiles || !tiles.size) return
   const ppd = pxPerDeg(view.zoom)
   const deg = tileDegrees(tileZoom)
@@ -385,11 +386,16 @@ function compositeTiles(ctx, tiles, tileZoom, view, viewport, dx, dy, alpha, cac
     canvas.height = rows * TILE_SIZE
   }
   cctx.clearRect(0, 0, canvas.width, canvas.height)
-  for (const [tileKey, { bitmap }] of tiles) {
-    if (!bitmap) continue
+  let drawn = 0
+  for (const [tileKey, { bitmap, noData }] of tiles) {
+    // Blank tiles (night, gaps) carry no imagery: drawing them would only
+    // cover the stale set or the backdrop with a useless sheet. Only the cloud
+    // layer skips them — borders and rain are legitimately mostly transparent.
+    if (!bitmap || (skipBlank && noData)) continue
     const [row, col] = tileKey.split(':').map(Number)
     if (row < range.row0 || row > range.row1 || col < range.col0 || col > range.col1) continue
     cctx.drawImage(bitmap, (col - range.col0) * TILE_SIZE, (row - range.row0) * TILE_SIZE)
+    drawn++
   }
   const x0 = viewport.width / 2 + (-180 + range.col0 * deg - view.lon) * ppd + dx
   const y0 = viewport.height / 2 + (view.lat - (90 - range.row0 * deg)) * ppd + dy
@@ -397,13 +403,19 @@ function compositeTiles(ctx, tiles, tileZoom, view, viewport, dx, dy, alpha, cac
   ctx.globalAlpha = alpha
   ctx.drawImage(canvas, 0, 0, canvas.width, canvas.height, x0, y0, cols * size, rows * size)
   ctx.restore()
+  return drawn > 0
 }
 
-function drawTiles(ctx, tiles, stale, view, viewport, dx, dy, alpha, key) {
+function drawTiles(ctx, tiles, stale, loading, view, viewport, dx, dy, alpha, key, skipBlank) {
   const tileZoom = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, Math.round(view.zoom)))
-  // The previous zoom's tiles stay on screen (scaled) until the new ones load.
-  if (stale) compositeTiles(ctx, stale.tiles, stale.zoom, view, viewport, dx, dy, alpha, `${key}:stale`)
-  compositeTiles(ctx, tiles, tileZoom, view, viewport, dx, dy, alpha, key)
+  // While the new set is still loading, keep the previous one on screen alone:
+  // mixing the two would double-blend overlays and ghost the borders. Once the
+  // new set is complete the stale one is dropped by the hook. A stale set with
+  // nothing drawable (night blanks) falls through to the partial new set.
+  if (stale && stale.tiles.size && loading) {
+    if (compositeTiles(ctx, stale.tiles, stale.zoom, view, viewport, dx, dy, alpha, `${key}:stale`, skipBlank)) return
+  }
+  compositeTiles(ctx, tiles, tileZoom, view, viewport, dx, dy, alpha, key, skipBlank)
 }
 
 export default function App() {
@@ -820,20 +832,20 @@ export default function App() {
     if (isRaw) {
       if (raw.image) drawImageAtBBox(ctx, raw.image, BBOX, view, viewport, shiftX, shiftY, cloudOpacity * fade)
     } else if (tiled && cloud !== 'none') {
-      drawTiles(ctx, cloudTiles.tiles.current, cloudTiles.stale.current, view, viewport, shiftX, shiftY, cloudOpacity * fade, 'cloud')
+      drawTiles(ctx, cloudTiles.tiles.current, cloudTiles.stale.current, cloudTiles.loading, view, viewport, shiftX, shiftY, cloudOpacity * fade, 'cloud', true)
     } else if (cloud !== 'none' && !cloudBlank && cloudImage) {
       const bbox = isRaw ? BBOX : frameBBox
       if (bbox) drawImageAtBBox(ctx, cloudImage, bbox, view, viewport, shiftX, shiftY, cloudOpacity * fade)
     }
     if (precipOn) {
       if (tiled) {
-        drawTiles(ctx, precipTiles.tiles.current, precipTiles.stale.current, view, viewport, shiftX, shiftY, precipOpacity * fade, 'precip')
+        drawTiles(ctx, precipTiles.tiles.current, precipTiles.stale.current, precipTiles.loading, view, viewport, shiftX, shiftY, precipOpacity * fade, 'precip', false)
       } else if (precip.image && frameBBox) {
         drawImageAtBBox(ctx, precip.image, frameBBox, view, viewport, shiftX, shiftY, precipOpacity * fade)
       }
     }
     if (tiled) {
-      drawTiles(ctx, linesTiles.tiles.current, linesTiles.stale.current, view, viewport, 0, 0, 1, 'lines')
+      drawTiles(ctx, linesTiles.tiles.current, linesTiles.stale.current, linesTiles.loading, view, viewport, 0, 0, 1, 'lines', false)
     } else if (lines.image && frameBBox) {
       drawImageAtBBox(ctx, lines.image, frameBBox, view, viewport, 0, 0, 1)
     }
