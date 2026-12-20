@@ -25,14 +25,45 @@ export const RAW_LAYER = 'mtg_fd:vis06_hrfi'
 // ~0.5 km sampling over the France bbox, close to the HRFI source grid.
 export const RAW_SIZE = { width: 2310, height: 2200 }
 
+// `group` drives the optgroup headings in the layer selector. Order matters:
+// groups appear in the order their first layer is encountered.
 export const CLOUD_LAYERS = [
-  { id: 'mtg_fd:rgb_cloudtype', label: 'Cloud type', note: 'Day & night' },
-  { id: 'mtg_fd:rgb_truecolour', label: 'True colour', note: 'Daylight only' },
-  { id: 'mtg_fd:rgb_cloudphase', label: 'Cloud phase', note: 'Day & night' },
-  { id: 'mtg_fd:rgb_fog', label: 'Fog / low cloud', note: 'Day & night' },
-  { id: 'raw_vis06', label: 'VIS0.6 HRFI · native', note: '0.5 km · daylight · processed locally' },
-  { id: 'none', label: 'No clouds', note: '' },
+  { id: 'mtg_fd:rgb_cloudtype', label: 'Cloud type', note: 'Day & night', group: 'Cloud imagery' },
+  { id: 'mtg_fd:rgb_truecolour', label: 'True colour', note: 'Daylight only', group: 'Cloud imagery' },
+  { id: 'mtg_fd:rgb_cloudphase', label: 'Cloud phase', note: 'Day & night', group: 'Cloud imagery' },
+  { id: 'mtg_fd:rgb_fog', label: 'Fog / low cloud', note: 'Day & night', group: 'Cloud imagery' },
+  { id: 'mtg_fd:rgb_dust', label: 'Dust', note: 'Day & night · dust & ash plumes', group: 'Cloud imagery' },
+  { id: 'mtg_fd:rgb_snow', label: 'Snow', note: 'Daylight · snow cover & fog', group: 'Cloud imagery' },
+  { id: 'mtg_fd:rgb_geocolour', label: 'Geo colour', note: 'Daylight only · natural-colour style', group: 'Cloud imagery' },
+  { id: 'mtg_fd:rgb_firetemperature', label: 'Fire temperature', note: 'Day & night · separates intense fires', group: 'Cloud imagery' },
+  { id: 'raw_vis06', label: 'VIS0.6 HRFI · native', note: '0.5 km · daylight · processed locally', group: 'Cloud imagery' },
+  { id: 'msg_rss:ir039_nrt', label: 'IR 3.9', note: 'Rapid scan · 5-min · day & night', group: 'Rapid scan · 5-min' },
+  { id: 'msg_rss:rgb_microphysics_nrt', label: 'Day microphysics', note: 'Rapid scan · 5-min · convective clouds', group: 'Rapid scan · 5-min' },
+  { id: 'msg_rss:rgb_natural_nrt', label: 'Natural colour', note: 'Rapid scan · 5-min · daylight only', group: 'Rapid scan · 5-min' },
+  { id: 'msg_rss:rgb_naturalenhncd_nrt', label: 'Natural colour enhanced', note: 'Rapid scan · 5-min · daylight only', group: 'Rapid scan · 5-min' },
+  // Hazard layers are sparse, mostly-transparent overlays: they need an alpha
+  // channel, so they always render as PNG even when the JPEG toggle is on
+  // (JPEG would composite the empty areas onto white and read as a blank frame).
+  { id: 'mtg_fd:frp', label: 'Fire radiative power', note: 'Detected fire hotspots · overlay', group: 'Hazards', overlay: true },
+  { id: 'mtg_fd:li_afa', label: 'Lightning', note: 'Accumulated flash area · 5-min · overlay', group: 'Hazards', overlay: true },
+  { id: 'none', label: 'No clouds', note: '', group: 'Cloud imagery' },
 ]
+
+// CLOUD_LAYERS grouped for rendering, preserving first-appearance order. The
+// "none" option is rendered separately (it is not a real imagery layer).
+export const CLOUD_GROUPS = (() => {
+  const groups = []
+  for (const layer of CLOUD_LAYERS) {
+    if (layer.id === 'none') continue
+    let group = groups.find((item) => item.name === layer.group)
+    if (!group) {
+      group = { name: layer.group, layers: [] }
+      groups.push(group)
+    }
+    group.layers.push(layer)
+  }
+  return groups
+})()
 
 // Native pixel grid over the France bbox for the RGB composites that carry more
 // detail than the selector tiers capture. Cloud Phase is documented 0.5 km;

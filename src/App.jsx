@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import {
   BBOX,
+  CLOUD_GROUPS,
   CLOUD_LAYERS,
   DEFAULT_RESOLUTION,
   MOTION_LAYER,
@@ -167,6 +168,12 @@ export default function App() {
   // JPEG is ~3x smaller and faster to stream than PNG for the opaque satellite
   // background; PNG stays the default (lossless, and required for the overlays).
   const wmsFormat = format === 'jpeg' ? 'image/jpeg' : 'image/png'
+  // Hazard overlays (fire, lightning) are sparse and mostly transparent, so they
+  // need an alpha channel: always render them as PNG, even when JPEG is selected.
+  // (JPEG would composite the empty areas onto white and read as a blank frame.)
+  const cloudDef = CLOUD_LAYERS.find((layer) => layer.id === cloud)
+  const bgFormat = cloudDef?.overlay ? 'image/png' : wmsFormat
+  const bgTransparent = cloudDef?.overlay ? true : format !== 'jpeg'
 
   useEffect(() => {
     let alive = true
@@ -297,7 +304,7 @@ export default function App() {
   // Fetched at canvas size so the lines stay crisp at any render resolution.
   const linesUrl = getMapUrl('backgrounds:ne_boundary_lines_land', null, { width: canvasWidth, height: canvasHeight })
   const cloudUrl = cloud !== 'none' && !isRaw && cloudTime
-    ? getMapUrl(cloud, cloudTime, { ...(RGB_NATIVE_SIZE[cloud] || mapSize), format: wmsFormat, transparent: format !== 'jpeg' })
+    ? getMapUrl(cloud, cloudTime, { ...(RGB_NATIVE_SIZE[cloud] || mapSize), format: bgFormat, transparent: bgTransparent })
     : null
   const rawUrl = isRaw && cloudTime
     ? getMapUrl(RAW_LAYER, cloudTime, { ...RAW_SIZE, format: 'image/geotiff', transparent: false })
@@ -705,9 +712,14 @@ export default function App() {
             <label className="field">
               <span>Cloud imagery</span>
               <select value={cloud} onChange={(event) => setCloud(event.target.value)}>
-                {CLOUD_LAYERS.map((layer) => (
-                  <option key={layer.id} value={layer.id}>{layer.label}</option>
+                {CLOUD_GROUPS.map((group) => (
+                  <optgroup key={group.name} label={group.name}>
+                    {group.layers.map((layer) => (
+                      <option key={layer.id} value={layer.id}>{layer.label}</option>
+                    ))}
+                  </optgroup>
                 ))}
+                <option value="none">No clouds</option>
               </select>
             </label>
             <p className="hint">{CLOUD_LAYERS.find((layer) => layer.id === cloud)?.note}</p>
