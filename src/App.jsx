@@ -13,14 +13,13 @@ import {
   formatTime,
   getLegendUrl,
   getMapUrl,
-  lonLatToPixel,
-  pixelToLonLat,
 } from './lib/wms.js'
 import { clearImageCache, getCacheStats, loadBytes, loadImage } from './lib/imageCache.js'
 import { estimateMotion } from './lib/nowcast.js'
 
 const MAX_BACK = 72 // 12 hours at 10-minute steps
 const MAX_FUTURE = 6 // 1 hour ahead
+const MAX_ZOOM = 8
 const MOTION_LAYER = 'mtg_fd:ir105_hrfi' // IR brightness temperature: clouds stand out from terrain
 
 function useImage(url) {
@@ -71,8 +70,13 @@ function useRawImage(url, workerRef, requestIdRef) {
 
 export default function App() {
   const canvasRef = useRef(null)
+  const frameRef = useRef(null)
   const workerRef = useRef(null)
   const rawRequestIdRef = useRef(0)
+  const pointersRef = useRef(new Map())
+  const gestureRef = useRef(null)
+  const lastTapRef = useRef({ time: 0, x: 0, y: 0 })
+  const zoomAtRef = useRef(() => {})
   const [latest, setLatest] = useState(null)
   const [bootError, setBootError] = useState('')
   const [offset, setOffset] = useState(0)
@@ -98,6 +102,8 @@ export default function App() {
     }
   })
   const [cacheStats, setCacheStats] = useState(() => getCacheStats())
+  const [viewport, setViewport] = useState({ width: 0, height: 0 })
+  const [view, setView] = useState({ scale: 1, x: 0, y: 0 })
 
   const resolution = RESOLUTIONS.find((item) => item.id === resolutionId) || RESOLUTIONS[1]
   const { width, height } = resolution
@@ -125,6 +131,33 @@ export default function App() {
       workerRef.current = null
     }
   }, [])
+
+  useEffect(() => {
+    const element = frameRef.current
+    if (!element) return undefined
+    const observer = new ResizeObserver(([entry]) => {
+      const { width: w, height: h } = entry.contentRect
+      setViewport({ width: w, height: h })
+    })
+    observer.observe(element)
+    return () => observer.disconnect()
+  }, [])
+
+  useEffect(() => {
+    const element = frameRef.current
+    if (!element) return undefined
+    const onWheel = (event) => {
+      event.preventDefault()
+      const rect = element.getBoundingClientRect()
+      zoomAtRef.current(event.clientX - rect.left, event.clientY - rect.top, Math.exp(-event.deltaY * 0.0015))
+    }
+    element.addEventListener('wheel', onWheel, { passive: false })
+    return () => element.removeEventListener('wheel', onWheel)
+  }, [])
+
+  useEffect(() => {
+    setView((current) => clampView(current))
+  }, [viewport])
 
   const frameTime = latest ? new Date(latest.getTime() - offset * STEP_MS) : null
   const displayTime = frameTime ? new Date(frameTime.getTime() + future * STEP_MS) : null
@@ -226,17 +259,128 @@ export default function App() {
     )
   }
 
-  function handleMouseMove(event) {
-    const rect = event.currentTarget.getBoundingClientRect()
-    const x = ((event.clientX - rect.left) / rect.width) * width
-    const y = ((event.clientY - rect.top) / rect.height) * height
-    setCursor(pixelToLonLat(x, y, mapSize))
+  function clampView(next) {
+    const scale = Math.min(MAX_ZOOM, Math.max(1, next.scale))
+    return {
+      scale,
+      x: Math.min(0, Math.max(viewport.width * (1 - scale), next.x)),
+      y: Math.min(0, Math.max(viewport.height * (1 - scale), next.y)),
+    }
+  }
+
+  function zoomAt(fx, fy, factor) {
+    setView((current) => {
+      const scale = Math.min(MAX_ZOOM, Math.max(1, current.scale * factor))
+      if (scale === current.scale) return current
+      const ratio = scale / current.scale
+      return clampView({
+        scale,
+        x: fx - (fx - current.x) * ratio,
+        y: fy - (fy - current.y) * ratio,
+      })
+    })
+  }
+  zoomAtRef.current = zoomAt
+
+  function localPoint(event) {
+    const rect = frameRef.current.getBoundingClientRect()
+    return { x: event.clientX - rect.left, y: event.clientY - rect.top }
+  }
+
+  function updateCursor(point) {
+    if (!viewport.width || !viewport.height) return
+    const u = (point.x - view.x) / (view.scale * viewport.width)
+    const v = (point.y - view.y) / (view.scale * viewport.height)
+    const lon = BBOX[0] + u * (BBOX[2] - BBOX[0])
+    const lat = BBOX[3] - v * (BBOX[3] - BBOX[1])
+    setCursor(
+      lon >= BBOX[0] && lon <= BBOX[2] && lat >= BBOX[1] && lat <= BBOX[3]
+        ? { lon, lat }
+        : null,
+    )
+  }
+
+  function onPointerDown(event) {
+    if (event.button && event.button !== 0) return
+    try {
+      event.currentTarget.setPointerCapture(event.pointerId)
+    } catch {
+      // synthetic or already-released pointers are fine to ignore
+    }
+    pointersRef.current.set(event.pointerId, localPoint(event))
+    gestureRef.current = null
+  }
+
+  function onPointerMove(event) {
+    const point = localPoint(event)
+    const pointers = pointersRef.current
+    if (!pointers.has(event.pointerId)) {
+      if (event.pointerType === 'mouse') updateCursor(point)
+      return
+    }
+
+    const previous = pointers.get(event.pointerId)
+    pointers.set(event.pointerId, point)
+
+    if (pointers.size === 1) {
+      const dx = point.x - previous.x
+      const dy = point.y - previous.y
+      if (dx || dy) {
+        setView((current) => current.scale === 1
+          ? current
+          : clampView({ ...current, x: current.x + dx, y: current.y + dy }))
+      }
+      if (event.pointerType === 'mouse') updateCursor(point)
+      return
+    }
+
+    const [a, b] = [...pointers.values()].slice(0, 2)
+    const centroid = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 }
+    const distance = Math.hypot(a.x - b.x, a.y - b.y)
+    const gesture = gestureRef.current
+    if (gesture && gesture.distance > 0) {
+      setView((current) => {
+        const scale = Math.min(MAX_ZOOM, Math.max(1, current.scale * (distance / gesture.distance)))
+        const ratio = scale / current.scale
+        return clampView({
+          scale,
+          x: centroid.x - (gesture.centroid.x - current.x) * ratio,
+          y: centroid.y - (gesture.centroid.y - current.y) * ratio,
+        })
+      })
+    }
+    gestureRef.current = { centroid, distance }
+  }
+
+  function onPointerUp(event) {
+    const point = localPoint(event)
+    pointersRef.current.delete(event.pointerId)
+    gestureRef.current = null
+    if (event.pointerType === 'touch' && pointersRef.current.size === 0) {
+      const now = Date.now()
+      const last = lastTapRef.current
+      if (now - last.time < 320 && Math.hypot(point.x - last.x, point.y - last.y) < 24) {
+        zoomAt(point.x, point.y, 2)
+        lastTapRef.current = { time: 0, x: 0, y: 0 }
+      } else {
+        lastTapRef.current = { time: now, x: point.x, y: point.y }
+      }
+    }
+  }
+
+  function screenPosition(lon, lat) {
+    const u = (lon - BBOX[0]) / (BBOX[2] - BBOX[0])
+    const v = (BBOX[3] - lat) / (BBOX[3] - BBOX[1])
+    return {
+      left: view.x + u * viewport.width * view.scale,
+      top: view.y + v * viewport.height * view.scale,
+    }
   }
 
   const ready = base.image && (cloud === 'none' || cloudImage) && (!precipOn || precip.image)
   const imageError = base.error || (isRaw ? raw.error : clouds.error) || precip.error
-  const locationPoint = location ? lonLatToPixel(location.lon, location.lat, mapSize) : null
-  const cursorPoint = cursor ? lonLatToPixel(cursor.lon, cursor.lat, mapSize) : null
+  const locationPoint = location ? screenPosition(location.lon, location.lat) : null
+  const cursorPoint = cursor ? screenPosition(cursor.lon, cursor.lat) : null
 
   return (
     <div className="app">
@@ -263,8 +407,25 @@ export default function App() {
 
       <main className="layout">
         <section className="map-panel">
-          <div className="map-frame" onMouseMove={handleMouseMove} onMouseLeave={() => setCursor(null)}>
-            <canvas ref={canvasRef} width={width} height={height} />
+          <div
+            ref={frameRef}
+            className="map-frame"
+            onPointerDown={onPointerDown}
+            onPointerMove={onPointerMove}
+            onPointerUp={onPointerUp}
+            onPointerCancel={onPointerUp}
+            onPointerLeave={() => setCursor(null)}
+            onDoubleClick={(event) => {
+              const point = localPoint(event)
+              zoomAt(point.x, point.y, 2)
+            }}
+          >
+            <div
+              className="map-content"
+              style={{ transform: `translate(${view.x}px, ${view.y}px) scale(${view.scale})` }}
+            >
+              <canvas ref={canvasRef} width={width} height={height} />
+            </div>
             {!ready && !imageError && !bootError && (
               <div className="loading">
                 {isRaw && raw.pending
@@ -276,17 +437,18 @@ export default function App() {
               <div className="loading error">{bootError || imageError}</div>
             )}
 
+            <div className="zoom-tools" onPointerDown={(event) => event.stopPropagation()}>
+              <button aria-label="Zoom in" onClick={() => zoomAt(viewport.width / 2, viewport.height / 2, 1.5)}>+</button>
+              <span>{Math.round(view.scale * 100)}%</span>
+              <button aria-label="Zoom out" onClick={() => zoomAt(viewport.width / 2, viewport.height / 2, 1 / 1.5)}>−</button>
+              <button aria-label="Reset view" onClick={() => setView({ scale: 1, x: 0, y: 0 })}>Fit</button>
+            </div>
+
             {cursorPoint && (
-              <div
-                className="cursor-mark"
-                style={{ left: `${(cursorPoint.x / width) * 100}%`, top: `${(cursorPoint.y / height) * 100}%` }}
-              />
+              <div className="cursor-mark" style={{ left: `${cursorPoint.left}px`, top: `${cursorPoint.top}px` }} />
             )}
             {crosshair && locationPoint && (
-              <div
-                className="location-mark"
-                style={{ left: `${(locationPoint.x / width) * 100}%`, top: `${(locationPoint.y / height) * 100}%` }}
-              >
+              <div className="location-mark" style={{ left: `${locationPoint.left}px`, top: `${locationPoint.top}px` }}>
                 <span className="ring" />
                 <span className="label">YOU</span>
               </div>
@@ -304,6 +466,7 @@ export default function App() {
                 ? `${cursor.lat.toFixed(2)}°N  ${cursor.lon.toFixed(2)}°E`
                 : `${BBOX[3].toFixed(1)}°N — ${BBOX[1].toFixed(1)}°N`}
             </span>
+            <span className="gesture-hint">scroll / pinch to zoom · drag or two fingers to pan · double tap to zoom</span>
             <span>© EUMETSAT {new Date().getUTCFullYear()} · EUMETView WMS</span>
           </div>
         </section>

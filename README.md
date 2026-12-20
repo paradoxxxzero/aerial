@@ -25,6 +25,8 @@ npm run dev
   nowcasting. IR is used for motion because static terrain dominates true-colour RGB.
 - Shows a crosshair at your browser location (with a fallback message if geolocation is denied)
   and a coordinate readout under the cursor.
+- Zoom and pan: mouse wheel / pinch to zoom, drag / two-finger drag to pan, double-click / double-tap
+  to zoom in, plus +/−/Fit buttons. The coordinate readout and location crosshair follow the view.
 - Selectable image resolution: 800×850, 1600×1700 (default) or 2400×2550. The service renders
   these on demand, so the first load at higher resolution is slower.
 - Caches downloaded frames in the browser via the Cache API, with a 100-frame / 80 MB cap and a
