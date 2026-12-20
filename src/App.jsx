@@ -228,10 +228,16 @@ export default function App() {
     setOffset((value) => Math.min(value, maxBack))
   }, [maxBack])
 
+  // The raw layer is fetched on its native 0.5 km grid; render the canvas at
+  // least that large so the selector resolution never downscales it away.
+  const canvasWidth = isRaw ? Math.max(width, RAW_SIZE.width) : width
+  const canvasHeight = isRaw ? Math.max(height, RAW_SIZE.height) : height
+
   const frameTime = latest ? new Date(latest.getTime() - offset * STEP_MS) : null
   const displayTime = frameTime ? new Date(frameTime.getTime() + future * STEP_MS) : null
   const previousTime = frameTime ? new Date(frameTime.getTime() - STEP_MS) : null
-  const baseUrl = getMapUrl('backgrounds:ne_background,backgrounds:ne_boundary_lines_land', null, mapSize)
+  // The satellite image is the background now; borders are a thin overlay on top.
+  const linesUrl = getMapUrl('backgrounds:ne_boundary_lines_land', null, mapSize)
   const cloudUrl = cloud !== 'none' && !isRaw && frameTime ? getMapUrl(cloud, frameTime, mapSize) : null
   const rawUrl = isRaw && frameTime
     ? getMapUrl(RAW_LAYER, frameTime, { ...RAW_SIZE, format: 'image/geotiff', transparent: false })
@@ -243,7 +249,7 @@ export default function App() {
   const previousCloudUrl = future > 0 && previousTime ? getMapUrl(MOTION_LAYER, previousTime, mapSize) : null
   const legendUrl = getLegendUrl(PRECIP_LAYER, PRECIP_STYLE)
 
-  const base = useImage(baseUrl)
+  const lines = useImage(linesUrl)
   const clouds = useImage(cloudUrl)
   const raw = useRawImage(rawUrl, workerRef, rawRequestIdRef)
   const precip = useImage(precipUrl)
@@ -252,7 +258,7 @@ export default function App() {
 
   useEffect(() => {
     setCacheStats(getCacheStats())
-  }, [base.image, clouds.image, raw.image, precip.image])
+  }, [lines.image, clouds.image, raw.image, precip.image])
 
   // Motion estimation runs in a worker: the SAD search is ~5M operations and
   // must not freeze the UI while the "predict" slider is being used.
@@ -292,27 +298,33 @@ export default function App() {
     const canvas = canvasRef.current
     if (!canvas) return
     const ctx = canvas.getContext('2d')
-    ctx.clearRect(0, 0, width, height)
-    if (base.image) ctx.drawImage(base.image, 0, 0, width, height)
+    ctx.clearRect(0, 0, canvasWidth, canvasHeight)
 
     const steps = future > 0 && motion ? future : 0
-    const dx = steps ? motion.dx * steps : 0
-    const dy = steps ? motion.dy * steps : 0
+    // Motion offsets are in IR-frame pixels (fetched at mapSize); scale them to
+    // the canvas resolution, which can be larger when the raw layer is active.
+    const scaleX = canvasWidth / mapSize.width
+    const scaleY = canvasHeight / mapSize.height
+    const dx = steps ? motion.dx * steps * scaleX : 0
+    const dy = steps ? motion.dy * steps * scaleY : 0
     const fade = steps ? Math.pow(0.92, steps) : 1
 
     if (cloudImage && cloud !== 'none') {
       ctx.save()
       ctx.globalAlpha = cloudOpacity * fade
-      ctx.drawImage(cloudImage, dx, dy, width, height)
+      ctx.drawImage(cloudImage, dx, dy, canvasWidth, canvasHeight)
       ctx.restore()
     }
     if (precip.image && precipOn) {
       ctx.save()
       ctx.globalAlpha = precipOpacity * fade
-      ctx.drawImage(precip.image, dx, dy, width, height)
+      ctx.drawImage(precip.image, dx, dy, canvasWidth, canvasHeight)
       ctx.restore()
     }
-  }, [base.image, cloudImage, precip.image, cloud, cloudOpacity, precipOpacity, future, motion, width, height])
+    if (lines.image) {
+      ctx.drawImage(lines.image, 0, 0, canvasWidth, canvasHeight)
+    }
+  }, [lines.image, cloudImage, precip.image, cloud, cloudOpacity, precipOpacity, future, motion, canvasWidth, canvasHeight])
 
   useEffect(() => {
     if (!playing) return undefined
@@ -484,8 +496,8 @@ export default function App() {
     }
   }
 
-  const ready = base.image && (cloud === 'none' || cloudImage) && (!precipOn || precip.image)
-  const imageError = base.error || (isRaw ? raw.error : clouds.error) || precip.error
+  const ready = (cloud === 'none' || cloudImage) && (!precipOn || precip.image)
+  const imageError = (isRaw ? raw.error : clouds.error) || precip.error
   const locationPoint = location ? screenPosition(location.lon, location.lat) : null
   const cursorPoint = cursor ? screenPosition(cursor.lon, cursor.lat) : null
 
@@ -531,7 +543,7 @@ export default function App() {
               className="map-content"
               style={{ transform: `translate(${view.x}px, ${view.y}px) scale(${view.scale})` }}
             >
-              <canvas ref={canvasRef} width={width} height={height} />
+              <canvas ref={canvasRef} width={canvasWidth} height={canvasHeight} />
             </div>
             {!ready && !imageError && !bootError && (
               <div className="loading">

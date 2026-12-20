@@ -55,7 +55,7 @@ button, select, input { font: inherit; }
 .map-frame {
   position: relative;
   width: 100%;
-  aspect-ratio: 800 / 850;
+  aspect-ratio: 21 / 20;
   max-height: calc(100vh - 140px);
   margin: 0 auto;
   overflow: hidden;

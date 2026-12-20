@@ -29,8 +29,11 @@ self.onmessage = async ({ data }) => {
       const value = Math.max(0, Math.min(255, Math.round(values[i])))
       histogram[value]++
     }
+    // Stretch to a high percentile: p99 clips the brightest ~1% of pixels
+    // (cloud tops) to flat white, erasing their texture. p99.9 keeps the
+    // gradation while still expanding the useful range.
     const low = percentile(histogram, 0.02)
-    const high = Math.max(low + 1, percentile(histogram, 0.99))
+    const high = Math.max(low + 1, percentile(histogram, 0.999))
     const span = high - low
 
     const lookup = new Uint8Array(256)

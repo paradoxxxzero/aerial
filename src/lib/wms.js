@@ -6,14 +6,17 @@ export const WMS = 'https://view.eumetsat.int/geoserver/ows'
 
 // Mainland France + a margin, in [west, south, east, north] / CRS:84 (lon/lat).
 export const BBOX = [-5.1, 41.3, 9.9, 51.2]
+// Width:height ≈ 21:20 matches the bbox's geographic aspect at mid-latitudes
+// (15° lon ≈ 1155 km vs 9.9° lat ≈ 1100 km) and the native RAW_SIZE grid, so
+// layers are not stretched and the raw layer aligns with the rendered ones.
 export const RESOLUTIONS = [
-  { id: 'standard', label: 'Standard', width: 800, height: 850 },
-  { id: 'high', label: 'High', width: 1600, height: 1700 },
-  { id: 'ultra', label: 'Ultra (slow)', width: 2400, height: 2550 },
+  { id: 'standard', label: 'Standard', width: 800, height: 762 },
+  { id: 'high', label: 'High', width: 1600, height: 1524 },
+  { id: 'ultra', label: 'Ultra (slow)', width: 2400, height: 2286 },
 ]
 export const DEFAULT_RESOLUTION = 'high'
 export const WIDTH = 1600
-export const HEIGHT = 1700
+export const HEIGHT = 1524
 export const STEP_MS = 10 * 60 * 1000 // MTG FCI cadence
 
 export const RAW_LAYER = 'mtg_fd:vis06_hrfi'
