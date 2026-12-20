@@ -153,6 +153,10 @@ function useRawImage(url, workerRef, requestIdRef) {
 // are actually present for the visible range.
 function useTileLayer(layer, timeMs, view, viewport, enabled, isOverlay = false) {
   const tilesRef = useRef(new Map())
+  // Previous fetch key's tiles ({ zoom, tiles }), kept on screen (scaled) while
+  // the new zoom/time tiles load so the map never goes blank mid-interaction.
+  const staleRef = useRef(null)
+  const prevTileZoomRef = useRef(0)
   const [version, setVersion] = useState(0)
   const rafRef = useRef(0)
   const mountedRef = useRef(true)
@@ -177,6 +181,10 @@ function useTileLayer(layer, timeMs, view, viewport, enabled, isOverlay = false)
       if (rafRef.current) cancelAnimationFrame(rafRef.current)
       for (const { bitmap } of tilesRef.current.values()) bitmap?.close?.()
       tilesRef.current.clear()
+      if (staleRef.current) {
+        for (const { bitmap } of staleRef.current.tiles.values()) bitmap?.close?.()
+        staleRef.current = null
+      }
     }
   }, [])
 
@@ -184,12 +192,27 @@ function useTileLayer(layer, timeMs, view, viewport, enabled, isOverlay = false)
     if (!enabled || !layer || !viewport.width || !viewport.height) return
     const key = `${layer}|${timeMs ?? ''}|${tileZoom}`
     if (fetchKeyRef.current !== key) {
-      // Layer, time or tile zoom changed: every cached tile is stale.
-      for (const { bitmap } of tilesRef.current.values()) bitmap?.close?.()
-      tilesRef.current.clear()
+      // Layer, time or tile zoom changed: every cached tile is stale. Keep the
+      // previous tiles on screen (drawn at their own geometry, scaled) until the
+      // new ones are ready — unless the layer itself changed, in which case the
+      // old imagery would be misleading.
+      if (staleRef.current) {
+        for (const { bitmap } of staleRef.current.tiles.values()) bitmap?.close?.()
+        staleRef.current = null
+      }
+      if (fetchKeyRef.current.split('|')[0] === layer) {
+        // Hand the current map over to the stale set so it stays on screen
+        // (scaled) until the new zoom/time tiles are ready.
+        staleRef.current = { zoom: prevTileZoomRef.current, tiles: tilesRef.current }
+      } else {
+        for (const { bitmap } of tilesRef.current.values()) bitmap?.close?.()
+        tilesRef.current.clear()
+      }
+      tilesRef.current = new Map()
       fetchKeyRef.current = key
       scheduleFlush()
     }
+    prevTileZoomRef.current = tileZoom
     const range = tileRangeForBBox(viewBBox(view, viewport), tileZoom, 1)
     // Evict tiles that fell outside the (margin-expanded) visible range.
     for (const [tileKey, { bitmap }] of tilesRef.current) {
@@ -197,6 +220,23 @@ function useTileLayer(layer, timeMs, view, viewport, enabled, isOverlay = false)
       if (row < range.row0 || row > range.row1 || col < range.col0 || col > range.col1) {
         bitmap?.close?.()
         tilesRef.current.delete(tileKey)
+        scheduleFlush()
+      }
+    }
+    // Same for the stale set, at its own zoom geometry.
+    const stale = staleRef.current
+    if (stale) {
+      const srange = tileRangeForBBox(viewBBox(view, viewport), stale.zoom, 1)
+      for (const [tileKey, { bitmap }] of stale.tiles) {
+        const [row, col] = tileKey.split(':').map(Number)
+        if (row < srange.row0 || row > srange.row1 || col < srange.col0 || col > srange.col1) {
+          bitmap?.close?.()
+          stale.tiles.delete(tileKey)
+          scheduleFlush()
+        }
+      }
+      if (!stale.tiles.size) {
+        staleRef.current = null
         scheduleFlush()
       }
     }
@@ -265,7 +305,19 @@ function useTileLayer(layer, timeMs, view, viewport, enabled, isOverlay = false)
     outOfCoverage = present > 0 && loaded === 0
   }
 
-  return { tiles: tilesRef.current, version, loading, allNoData, outOfCoverage }
+  // Once the new tiles are ready the stale set has served its purpose: drop it.
+  // Safe to close here because the redraw effect reads the refs live (it runs
+  // after this effect in the same commit).
+  useEffect(() => {
+    if (loading || !staleRef.current) return
+    for (const { bitmap } of staleRef.current.tiles.values()) bitmap?.close?.()
+    staleRef.current = null
+    setVersion((value) => value + 1)
+  }, [loading])
+
+  // Refs, not snapshots: the redraw effect must read the live maps at run time,
+  // after every effect of the commit has had a chance to swap them.
+  return { tiles: tilesRef, stale: staleRef, version, loading, allNoData, outOfCoverage }
 }
 
 // Isotropic equirectangular projection helpers. Equal pixels per degree of
@@ -299,21 +351,20 @@ function drawImageAtBBox(ctx, image, bbox, view, viewport, dx, dy, alpha) {
 // out-of-bounds source rects proportionally instead of extending them).
 const compositeCache = new Map()
 
-function drawTiles(ctx, tiles, view, viewport, dx, dy, alpha, key) {
-  if (!tiles.size) return
+function compositeTiles(ctx, tiles, tileZoom, view, viewport, dx, dy, alpha, cacheKey) {
+  if (!tiles || !tiles.size) return
   const ppd = pxPerDeg(view.zoom)
-  const tileZoom = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, Math.round(view.zoom)))
   const deg = tileDegrees(tileZoom)
   const size = TILE_SIZE * 2 ** (view.zoom - tileZoom)
   const range = tileRangeForBBox(viewBBox(view, viewport), tileZoom, 0)
   const cols = range.col1 - range.col0 + 1
   const rows = range.row1 - range.row0 + 1
   if (cols <= 0 || rows <= 0) return
-  let composite = compositeCache.get(key)
+  let composite = compositeCache.get(cacheKey)
   if (!composite) {
     const canvas = document.createElement('canvas')
     composite = { canvas, ctx: canvas.getContext('2d') }
-    compositeCache.set(key, composite)
+    compositeCache.set(cacheKey, composite)
   }
   const { canvas, ctx: cctx } = composite
   if (canvas.width !== cols * TILE_SIZE || canvas.height !== rows * TILE_SIZE) {
@@ -333,6 +384,13 @@ function drawTiles(ctx, tiles, view, viewport, dx, dy, alpha, key) {
   ctx.globalAlpha = alpha
   ctx.drawImage(canvas, 0, 0, canvas.width, canvas.height, x0, y0, cols * size, rows * size)
   ctx.restore()
+}
+
+function drawTiles(ctx, tiles, stale, view, viewport, dx, dy, alpha, key) {
+  const tileZoom = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, Math.round(view.zoom)))
+  // The previous zoom's tiles stay on screen (scaled) until the new ones load.
+  if (stale) compositeTiles(ctx, stale.tiles, stale.zoom, view, viewport, dx, dy, alpha, `${key}:stale`)
+  compositeTiles(ctx, tiles, tileZoom, view, viewport, dx, dy, alpha, key)
 }
 
 export default function App() {
@@ -749,20 +807,20 @@ export default function App() {
     if (isRaw) {
       if (raw.image) drawImageAtBBox(ctx, raw.image, BBOX, view, viewport, shiftX, shiftY, cloudOpacity * fade)
     } else if (tiled && cloud !== 'none') {
-      drawTiles(ctx, cloudTiles.tiles, view, viewport, shiftX, shiftY, cloudOpacity * fade, 'cloud')
+      drawTiles(ctx, cloudTiles.tiles.current, cloudTiles.stale.current, view, viewport, shiftX, shiftY, cloudOpacity * fade, 'cloud')
     } else if (cloud !== 'none' && !cloudBlank && cloudImage) {
       const bbox = isRaw ? BBOX : frameBBox
       if (bbox) drawImageAtBBox(ctx, cloudImage, bbox, view, viewport, shiftX, shiftY, cloudOpacity * fade)
     }
     if (precipOn) {
       if (tiled) {
-        drawTiles(ctx, precipTiles.tiles, view, viewport, shiftX, shiftY, precipOpacity * fade, 'precip')
+        drawTiles(ctx, precipTiles.tiles.current, precipTiles.stale.current, view, viewport, shiftX, shiftY, precipOpacity * fade, 'precip')
       } else if (precip.image && frameBBox) {
         drawImageAtBBox(ctx, precip.image, frameBBox, view, viewport, shiftX, shiftY, precipOpacity * fade)
       }
     }
     if (tiled) {
-      drawTiles(ctx, linesTiles.tiles, view, viewport, 0, 0, 1, 'lines')
+      drawTiles(ctx, linesTiles.tiles.current, linesTiles.stale.current, view, viewport, 0, 0, 1, 'lines')
     } else if (lines.image && frameBBox) {
       drawImageAtBBox(ctx, lines.image, frameBBox, view, viewport, 0, 0, 1)
     }
