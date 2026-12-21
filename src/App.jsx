@@ -595,15 +595,28 @@ export default function App() {
     setFrameBBox((current) => current ?? viewBBox(fit, viewport))
   }, [viewport])
 
-  const latest = layerTimes?.[PRECIP_LAYER]?.latest ?? null
-
   // Never offer a frame older than the oldest one the visible layers can serve.
   const isRaw = cloud === 'raw_vis06'
+  const cloudLayerName = isRaw ? RAW_LAYER : cloud
+
+  // Anchor "now" to the freshest frame the *visible* layers can show. Precip
+  // (h40b) is a derived product that routinely lags the cloud imagery by a step
+  // or two, so anchoring to it alone drags the whole timeline into the past.
+  let latest = null
+  if (layerTimes) {
+    const anchors = []
+    if (cloud !== 'none' && layerTimes[cloudLayerName]?.latest) anchors.push(layerTimes[cloudLayerName].latest)
+    if (precipOn && layerTimes[PRECIP_LAYER]?.latest) anchors.push(layerTimes[PRECIP_LAYER].latest)
+    latest = anchors.length
+      ? new Date(Math.max(...anchors.map((entry) => entry.getTime())))
+      : layerTimes[PRECIP_LAYER]?.latest ?? null
+  }
+
   let earliestMs = null
   if (layerTimes) {
     const candidates = []
     if (precipOn) candidates.push(PRECIP_LAYER)
-    if (cloud !== 'none') candidates.push(isRaw ? RAW_LAYER : cloud)
+    if (cloud !== 'none') candidates.push(cloudLayerName)
     if (future > 0) candidates.push(MOTION_LAYER)
     let earliest = Infinity
     for (const name of candidates) {
@@ -623,13 +636,19 @@ export default function App() {
   const frameTime = latest ? new Date(latest.getTime() - offset * STEP_MS) : null
   const displayTime = frameTime ? new Date(frameTime.getTime() + future * STEP_MS) : null
   const previousTime = frameTime ? new Date(frameTime.getTime() - STEP_MS) : null
-  // The cloud layer can lag the precipitation layer's latest frame. Requesting a
-  // time it doesn't serve returns a blank image. Clamp the cloud request to the
-  // newest frame the cloud layer actually has.
-  const cloudLayerName = isRaw ? RAW_LAYER : cloud
+  // A cloud layer can lag the timeline anchor (e.g. when precip is fresher).
+  // Requesting a time it doesn't serve returns a blank image, so clamp the
+  // cloud request down to the newest frame that layer actually has.
   const cloudLatest = layerTimes?.[cloudLayerName]?.latest ?? null
   const cloudTime = frameTime && cloudLatest && frameTime.getTime() > cloudLatest.getTime()
     ? cloudLatest
+    : frameTime
+  // Precip (h40b) is a derived product that often lags a fresh cloud anchor. The
+  // WMS nearest-match search throws once a request falls outside the layer's
+  // servable range, so clamp precip down to the newest frame it actually has.
+  const precipLatest = layerTimes?.[PRECIP_LAYER]?.latest ?? null
+  const precipTime = frameTime && precipLatest && frameTime.getTime() > precipLatest.getTime()
+    ? precipLatest
     : frameTime
 
   // WMS fetch geometry: the frame covers frameBBox at the viewport's aspect so it
@@ -678,8 +697,8 @@ export default function App() {
         transparent: format !== 'jpeg',
       })
     : null
-  const precipUrl = !tiled && precipOn && frameTime && wmsBBox
-    ? getMapUrl(PRECIP_LAYER, frameTime, { bbox: wmsBBox, width: fetchWidth, height: fetchHeight, styles: PRECIP_STYLE })
+  const precipUrl = !tiled && precipOn && precipTime && wmsBBox
+    ? getMapUrl(PRECIP_LAYER, precipTime, { bbox: wmsBBox, width: fetchWidth, height: fetchHeight, styles: PRECIP_STYLE })
     : null
   // Motion frames stay on the France bbox (a fixed reference) so panning never
   // triggers extra WMS requests; the pixel offset is converted to degrees below.
@@ -701,7 +720,7 @@ export default function App() {
   )
   const precipTiles = useTileLayer(
     tiled && precipOn ? PRECIP_LAYER : null,
-    frameTime ? frameTime.getTime() : null,
+    precipTime ? precipTime.getTime() : null,
     view,
     viewport,
     tiled && precipOn,

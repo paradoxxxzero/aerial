@@ -267,6 +267,42 @@ function parseTime(value) {
   return Number.isNaN(time.getTime()) ? null : time
 }
 
+// GWC's multidimensional DescribeDomains reports the time range a layer actually
+// serves. Unlike the WMS GetCapabilities `default` — which lags ingestion by
+// ~30 min — this tracks the tile cache and stays much closer to the present,
+// though for some layers it can still trail the true latest frame by one step.
+async function fetchGwcDomain(layer) {
+  try {
+    const url = `${GWC_WMTS}?service=WMTS&version=1.0.0&request=DescribeDomains&layer=${encodeURIComponent(layer)}`
+    const response = await fetch(url)
+    if (!response.ok) return null
+    const text = await response.text()
+    const blocks = text.match(/<DimensionDomain>[\s\S]*?<\/DimensionDomain>/g) || []
+    for (const block of blocks) {
+      if (!/Identifier>\s*time\s*</.test(block)) continue
+      const domain = block.match(/<Domain>([\s\S]*?)<\/Domain>/)
+      if (!domain) continue
+      const stamps = domain[1].match(/\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z/g) || []
+      if (!stamps.length) continue
+      return { earliest: parseTime(stamps[0]), latest: parseTime(stamps[stamps.length - 1]) }
+    }
+    return null
+  } catch {
+    return null
+  }
+}
+
+// Fetches the time domain for every tracked layer in parallel; GWC is not
+// rate-limited, so the fan-out is cheap. Layers that fail are simply omitted.
+async function fetchGwcLatestTimes(layers) {
+  const results = await Promise.all(layers.map((layer) => fetchGwcDomain(layer)))
+  const times = {}
+  results.forEach((entry, index) => {
+    if (entry?.latest) times[layers[index]] = entry
+  })
+  return times
+}
+
 function cachedLayerTimes() {
   try {
     const value = JSON.parse(localStorage.getItem(LAYER_TIMES_KEY))
@@ -308,6 +344,19 @@ async function readLayerTimes() {
     if (latest) times[name] = { latest, earliest: earliest || latest }
   }
   if (!times[PRECIP_LAYER]) throw new Error(`No time dimension found for ${PRECIP_LAYER}`)
+
+  // The WMS `default` lags ingestion by ~30 min; GWC's DescribeDomains tracks the
+  // tile cache and is much fresher. Take the newer latest per layer, but keep the
+  // WMS extent for `earliest` — GWC only knows about tiles it has cached, so its
+  // start can be far more recent than the archive the WMS can actually serve.
+  const gwcTimes = await fetchGwcLatestTimes(TRACKED_LAYERS)
+  for (const name of TRACKED_LAYERS) {
+    const gwc = gwcTimes[name]
+    if (!gwc?.latest) continue
+    const current = times[name]
+    const latest = !current?.latest || gwc.latest > current.latest ? gwc.latest : current.latest
+    times[name] = { latest, earliest: current?.earliest || gwc.earliest || latest }
+  }
 
   try {
     localStorage.setItem(LAYER_TIMES_KEY, JSON.stringify({
